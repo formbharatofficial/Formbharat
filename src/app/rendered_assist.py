@@ -175,7 +175,7 @@ def assist_rendered_page(browser, url, verified_profile):
     return _assist_html(local_url, browser.open(local_url), verified_profile)
 
 
-def assist_verified_profile(browser, url, profile_id, reread=False):
+def assist_verified_profile(browser, url, profile_id, reread=False, learner_choice=None):
     """Fill a local page from the verified profile stored for profile_id.
 
     A caller-supplied profile dictionary is not accepted. An unverified
@@ -200,6 +200,14 @@ def assist_verified_profile(browser, url, profile_id, reread=False):
         html = browser.read_current()
     else:
         html = browser.open(local_url)
+    if (
+        str(local_url).lower().startswith("http")
+        and fill_from is not None
+        and callable(getattr(browser, "apply_ai_guide", None))
+    ):
+        html = browser.apply_ai_guide(fill_from, learner_choice)
+    elif learner_choice and callable(getattr(browser, "apply_learner_choices", None)):
+        html = browser.apply_learner_choices(learner_choice)
     documents = saved_documents(selected) if stored is not None else None
     directory = tempfile.mkdtemp(prefix="fb-fit-")
     try:
@@ -234,7 +242,19 @@ def run_local_assist(payload, sessions, browser_factory):
 
     The payload cannot carry profile values or HTML. Reread uses the
     page already open in the session and does not navigate again.
+    Edge work stays on one thread so a later click can reuse the window.
     """
+    from flask import copy_current_request_context, has_request_context
+
+    from app.browser import browser_calls
+
+    work = _run_local_assist
+    if has_request_context():
+        work = copy_current_request_context(_run_local_assist)
+    return browser_calls.call(work, payload, sessions, browser_factory)
+
+
+def _run_local_assist(payload, sessions, browser_factory):
     if not isinstance(payload, dict):
         raise ValueError("request must be a JSON object")
     if any(key in payload for key in _CALLER_PROFILE_KEYS):
@@ -258,14 +278,26 @@ def run_local_assist(payload, sessions, browser_factory):
         if browser is None or not callable(getattr(browser, "read_current", None)):
             raise ValueError("open a local page before rereading it")
         url = getattr(browser, "url", None) or payload.get("url")
-        result = assist_verified_profile(browser, url, profile_id, reread=True)
+        result = assist_verified_profile(
+            browser,
+            url,
+            profile_id,
+            reread=True,
+            learner_choice=payload.get("learner_choice"),
+        )
     else:
         url = _local_page(payload.get("url"))
         browser = sessions.get(profile_id)
         if browser is None:
             browser = browser_factory()
             sessions[profile_id] = browser
-        result = assist_verified_profile(browser, url, profile_id, reread=False)
+        result = assist_verified_profile(
+            browser,
+            url,
+            profile_id,
+            reread=False,
+            learner_choice=payload.get("learner_choice"),
+        )
 
     result["success"] = True
     return result

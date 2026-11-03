@@ -95,6 +95,7 @@ def _brief(field):
         "label": field.get("label") or "",
         "type": field.get("type") or "",
         "placeholder": field.get("placeholder") or "",
+        "group": field.get("group") or "",
     }
 
 
@@ -162,7 +163,18 @@ def _http_ask(kind, fields, profile_keys):
             "Map each field to one profile key from the allowed list. "
             "Reply with a JSON array of "
             '{"id","profile_key"}. Use an empty profile_key when none fits. '
-            "Do not return a person's data, only the key name.\nFields:\n"
+            "Do not return a person's data, only the key name. "
+            "Read group, the row caption, before the box placeholder. "
+            "The applicant's own first, middle, last, or full name uses name. "
+            "A relation, father, husband, spouse, or guardian row uses father_name. "
+            "A mother row uses mother_name. Never put name into a relative's box. "
+            "If that relative is not in the allowed keys, use an empty profile_key. "
+            "Code splits the saved name. A date box that shows DD-MM-YYYY uses dob. "
+            "An RTO or office list uses district. A house, street, locality, or location box uses address. "
+            "A pincode box uses pincode. Gender uses gender. "
+            "Leave tehsil, village, place of birth, qualification, blood group, and identification marks empty "
+            "when no allowed key is that fact. "
+            "Never map OTP, CAPTCHA, password, or payment.\nFields:\n"
             + json.dumps(fields, ensure_ascii=False)
             + "\nAllowed keys:\n"
             + json.dumps(list(profile_keys), ensure_ascii=False)
@@ -187,7 +199,11 @@ def assist_fields(fields, profile, ask=None):
         if isinstance(field, dict)
         and not field.get("ai_blocked")
         and field.get("matched") is not True
-        and str(field.get("type") or "").lower() not in _UNSAFE_TYPES
+        and str(field.get("type") or "").lower() not in _UNSAFE_TYPES | {"hidden"}
+        and (
+            str(field.get("label") or "").strip()
+            or str(field.get("placeholder") or "").strip()
+        )
     ]
     if not open_fields:
         return fields
@@ -224,14 +240,19 @@ def assist_fields(fields, profile, ask=None):
         field = _key_for(item, allowed)
         if field is None or user_keeps(field):
             continue
-        profile_key = str(item.get("profile_key") or "").strip()
+        from app.profile_parts import assigned_key, written_value
+
+        profile_key = assigned_key(field, str(item.get("profile_key") or ""))
         if profile_key not in PROFILE_FIELDS:
             continue
         value = str(saved.get(profile_key) or "").strip()
         if not value:
             continue
+        shaped = written_value(profile_key, value, field)
+        if not shaped:
+            continue
         field["profile_key"] = profile_key
-        field["profile_value"] = value
+        field["profile_value"] = shaped
         field["matched"] = True
         field["match_confidence"] = "high"
         field["ai_purpose"] = profile_key

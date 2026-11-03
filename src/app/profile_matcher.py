@@ -1,3 +1,6 @@
+from app.profile_parts import assigned_key, suggest, written_value
+
+
 def match_profile_to_fields(fields, profile):
     """
     Form fields ko saved user profile se safely match karta hai.
@@ -220,11 +223,19 @@ def match_profile_to_fields(fields, profile):
             .replace("-", "_")
             .replace(" ", "_")
         )
+        placeholder = (
+            str(item.get("placeholder") or "")
+            .lower()
+            .strip()
+            .replace("-", "_")
+            .replace(" ", "_")
+        )
 
         combined = " ".join([
             field_id,
             name,
-            label
+            label,
+            placeholder,
         ])
 
         # --------------------------------------------------
@@ -263,6 +274,12 @@ def match_profile_to_fields(fields, profile):
             result.append(item)
             continue
 
+        hinted = suggest(item, profile)
+        if hinted:
+            item.update(hinted)
+            result.append(item)
+            continue
+
         matched_key = None
         match_confidence = "low"
 
@@ -276,6 +293,7 @@ def match_profile_to_fields(fields, profile):
                 field_id in names
                 or name in names
                 or label in names
+                or placeholder in names
             ):
                 matched_key = profile_key
                 match_confidence = "high"
@@ -345,6 +363,9 @@ def match_profile_to_fields(fields, profile):
                 result.append(item)
                 continue
 
+        if matched_key:
+            matched_key = assigned_key(item, matched_key)
+
         if (
             matched_key
             and match_confidence == "high"
@@ -353,8 +374,8 @@ def match_profile_to_fields(fields, profile):
         ):
 
             item["profile_key"] = matched_key
-            item["profile_value"] = profile.get(matched_key)
-            item["matched"] = True
+            item["profile_value"] = written_value(matched_key, profile.get(matched_key), item)
+            item["matched"] = bool(item["profile_value"])
             item["match_confidence"] = match_confidence
 
         elif matched_key and match_confidence != "high":

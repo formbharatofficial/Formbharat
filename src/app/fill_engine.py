@@ -108,13 +108,20 @@ def _find_tag(soup, field_id, field_name, field_type, value):
 
 
 def _select_matching_option(tag, value):
+    from app.profile_parts import fold_token
+
     matches = []
+    folded = fold_token(value)
     for option in tag.find_all("option"):
-        if _same_text(option.get("value", ""), value) or _same_text(
-            option.get_text(" ", strip=True),
-            value,
-        ):
+        text = option.get_text(" ", strip=True)
+        if _same_text(option.get("value", ""), value) or _same_text(text, value):
             matches.append(option)
+    if len(matches) != 1 and len(folded) >= 4:
+        matches = []
+        for option in tag.find_all("option"):
+            text = fold_token(option.get_text(" ", strip=True))
+            if folded == text or folded in text or text in folded:
+                matches.append(option)
     if len(matches) != 1:
         return False
     chosen = matches[0]
@@ -222,8 +229,11 @@ def fill_form(html, matched_fields):
                 affirmative and tag_type == "checkbox"
             )
             if tag_type == "radio":
-                chosen = _same_text(option_value, value) or (
-                    affirmative and not option_value
+                chosen = (
+                    _same_text(option_value, value)
+                    or _same_text(field.get("label"), value)
+                    or _same_text(field.get("placeholder"), value)
+                    or (affirmative and not option_value)
                 )
                 if field_id and affirmative:
                     chosen = True

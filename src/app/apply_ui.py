@@ -543,17 +543,20 @@ def _form_page_url(vacancy):
     return ""
 
 
-def _site_fill(slot, url, again=False):
+def _site_fill(slot, url, again=False, learner_choice=None):
     from app.browser import BrowserSession
     from app.rendered_assist import run_local_assist
 
+    payload = {
+        "profile_id": slot,
+        "url": url,
+        "action": "reread" if again else "open",
+    }
+    if learner_choice:
+        payload["learner_choice"] = learner_choice
     try:
         return run_local_assist(
-            {
-                "profile_id": slot,
-                "url": url,
-                "action": "reread" if again else "open",
-            },
+            payload,
             current_app.extensions.setdefault("local_browser_sessions", {}),
             BrowserSession,
         )
@@ -563,6 +566,14 @@ def _site_fill(slot, url, again=False):
         if isinstance(error, ValueError):
             raise
         if "playwright" in type(error).__module__:
+            print(f"Form page failed: {type(error).__name__}: {error}", flush=True)
+            sessions = current_app.extensions.get("local_browser_sessions") or {}
+            browser = sessions.pop(slot, None)
+            if browser is not None and callable(getattr(browser, "close", None)):
+                try:
+                    browser.close()
+                except Exception:
+                    pass
             raise ValueError("यह पन्ना नहीं खुला") from error
         raise
 
@@ -752,7 +763,7 @@ def _form_flows():
         "licence": {
             "title": "ड्राइविंग लाइसेंस",
             "url": "https://sarathi.parivahan.gov.in/sarathiservice/stateSelection.do",
-            "pay_note": "राज्य एक बार आप चुनोगे। नाम वाले खाने भरे जाएँगे। OTP, कैप्चा और Submit आप करेंगे।",
+            "pay_note": "नाम वाले खाने भरे जाएँगे। OTP, कैप्चा और आखिरी Submit आप करेंगे।",
             "services": (
                 _service("learner", "लर्नर लाइसेंस", _LICENCE_FIELDS, (_PHOTO_DOC, _SIGN_DOC)),
                 _service("driving", "ड्राइविंग लाइसेंस", _LICENCE_FIELDS, (_PHOTO_DOC, _SIGN_DOC)),
@@ -815,6 +826,97 @@ def _flow_choice(form_key, service_key):
         if service["key"] == service_key:
             return service
     return None
+
+
+_LEARNER_STATES = (
+    "Andhra Pradesh",
+    "Arunachal Pradesh",
+    "Assam",
+    "Bihar",
+    "Chhattisgarh",
+    "Goa",
+    "Gujarat",
+    "Haryana",
+    "Himachal Pradesh",
+    "Jharkhand",
+    "Karnataka",
+    "Kerala",
+    "Madhya Pradesh",
+    "Maharashtra",
+    "Manipur",
+    "Meghalaya",
+    "Mizoram",
+    "Nagaland",
+    "Odisha",
+    "Punjab",
+    "Rajasthan",
+    "Sikkim",
+    "Tamil Nadu",
+    "Telangana",
+    "Tripura",
+    "Uttar Pradesh",
+    "Uttarakhand",
+    "West Bengal",
+    "Andaman and Nicobar",
+    "Chandigarh",
+    "Dadra and Nagar Haveli and Daman and Diu",
+    "Delhi",
+    "Jammu and Kashmir",
+    "Ladakh",
+    "Lakshadweep",
+    "Puducherry",
+)
+_LEARNER_VEHICLES = (
+    ("mcwog", "बिना गियर की बाइक"),
+    ("mcwg", "गियर वाली बाइक"),
+    ("lmv", "कार"),
+)
+_LEARNER_AUTH = (
+    ("aadhaar", "आधार से जाँच"),
+    ("sarathi", "सारथी मोबाइल से जाँच"),
+)
+
+
+def _learner_questions(form_key, service_key):
+    return form_key == "licence" and service_key == "learner"
+
+
+def _learner_label(pairs, key):
+    for item_key, label in pairs:
+        if item_key == key:
+            return label
+    return ""
+
+
+def _saved_learner_choice():
+    saved = session.get("learner_choices")
+    if not isinstance(saved, dict):
+        return {}
+    choice = saved.get("learner")
+    return dict(choice) if isinstance(choice, dict) else {}
+
+
+def _save_learner_choice(form):
+    state = str(form.get("learner_state") or "").strip()
+    district = " ".join(str(form.get("learner_district") or "").split())
+    vehicle = str(form.get("learner_vehicle") or "").strip()
+    auth = str(form.get("learner_auth") or "").strip()
+    if state not in _LEARNER_STATES or not 2 <= len(district) <= 40:
+        return False
+    if not _learner_label(_LEARNER_VEHICLES, vehicle):
+        return False
+    if not _learner_label(_LEARNER_AUTH, auth):
+        return False
+    saved = session.get("learner_choices")
+    saved = dict(saved) if isinstance(saved, dict) else {}
+    saved["learner"] = {
+        "state": state,
+        "district": district,
+        "vehicle": vehicle,
+        "auth": auth,
+    }
+    session["learner_choices"] = saved
+    return True
 
 
 def _saved_number(form_key, service_key):
@@ -915,12 +1017,20 @@ def register_apply_routes(app):
             return redirect(url_for("profile_page"))
         if request.method == "POST" and choice["number"]:
             _save_number(form["key"], choice["key"], request.form.get("record_number"))
+        ask_learner = _learner_questions(form["key"], choice["key"])
+        if request.method == "POST" and ask_learner:
+            _save_learner_choice(request.form)
+        picked = _saved_learner_choice() if ask_learner else {}
+        learner_ready = not ask_learner or bool(
+            picked.get("state") and picked.get("district")
+            and picked.get("vehicle") and picked.get("auth")
+        )
         checks = _service_checks(
             get_profile(slot), _documents(slot), form["key"], choice
         )
         ready = all(item["ok"] for item in checks)
         if request.path.endswith("/pay"):
-            if not ready:
+            if not ready or not learner_ready:
                 return redirect(url_for(
                     "other_fill_check", form_key=form["key"], service=choice["key"]
                 ))
@@ -933,6 +1043,11 @@ def register_apply_routes(app):
 <div class="container">
 <h1>{{ title }}</h1>
 <p>जो इस काम में चाहिए वह सेव है। ₹{{ fee }} FormBharat का शुल्क है। UPI ऐप को पता नहीं चलता कि पैसे आ गए, इसलिए paid नहीं लिखा जाएगा।</p>
+{% if learner_choice %}
+<p>राज्य: {{ learner_choice.state }}। जिला: {{ learner_choice.district }}।</p>
+<p>गाड़ी: {{ learner_choice.vehicle_label }}। जाँच: {{ learner_choice.auth_label }}।</p>
+<p>राज्य, जिला, गाड़ी और जाँच ऐप सरकारी पन्ने पर चुनेगा। OTP, कैप्चा और आखिरी Submit आप करेंगे।</p>
+{% endif %}
 {% if upi %}<p><a class="fb-go" href="{{ upi }}">UPI से ₹{{ fee }} भेजें</a></p>{% endif %}
 <form method="POST" action="{{ fill_url }}">
 <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
@@ -952,6 +1067,12 @@ def register_apply_routes(app):
                 service=choice["key"],
                 form_url=form["url"],
                 pay_note=_flow(form["key"])["pay_note"],
+                learner_choice={
+                    "state": picked.get("state", ""),
+                    "district": picked.get("district", ""),
+                    "vehicle_label": _learner_label(_LEARNER_VEHICLES, picked.get("vehicle")),
+                    "auth_label": _learner_label(_LEARNER_AUTH, picked.get("auth")),
+                } if ask_learner and learner_ready else None,
                 csrf_token=issue_csrf_token(),
             )
         return render_template_string(
@@ -962,7 +1083,9 @@ def register_apply_routes(app):
 <body>
 <div class="container">
 <h1>{{ title }}</h1>
-{% if ready %}
+{% if ready and ask_learner and not learner_ready %}
+<p>जो इस काम में चाहिए वह सेव है। राज्य, गाड़ी और जाँच का तरीका चुनो। उसके बाद ₹{{ fee }} है।</p>
+{% elif ready %}
 <p>जो इस काम में चाहिए वह सेव है। आगे ₹{{ fee }} है, फिर फॉर्म भरा जाएगा।</p>
 {% else %}
 <p>अभी ₹{{ fee }} नहीं कटेगा। नीचे जो सेव नहीं है, वही इस काम के लिए चाहिए। बाकी प्रोफाइल सेव रहती है, यहाँ नहीं दिखती।</p>
@@ -980,9 +1103,32 @@ def register_apply_routes(app):
 <button class="fb-go" type="submit">नंबर सेव करो</button>
 </form>
 {% endif %}
-{% if ready %}
+{% if ask_learner and ready %}
+<form method="POST">
+<input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+<label>राज्य</label>
+<select name="learner_state" required>
+<option value="">चुनो</option>
+{% for name in states %}
+<option value="{{ name }}" {% if picked.state == name %}selected{% endif %}>{{ name }}</option>
+{% endfor %}
+</select>
+<label>जिला</label>
+<input name="learner_district" value="{{ picked.district or '' }}" autocomplete="off" required>
+<p>कौन सी गाड़ी सीखनी है?</p>
+{% for item in vehicles %}
+<label class="fb-choice"><input type="radio" name="learner_vehicle" value="{{ item.key }}" {% if picked.vehicle == item.key %}checked{% endif %} required> {{ item.label }}</label>
+{% endfor %}
+<p>जाँच किससे होगी?</p>
+{% for item in auths %}
+<label class="fb-choice"><input type="radio" name="learner_auth" value="{{ item.key }}" {% if picked.auth == item.key %}checked{% endif %} required> {{ item.label }}</label>
+{% endfor %}
+<button class="fb-go" type="submit">ये तीन बातें सेव करो</button>
+</form>
+{% endif %}
+{% if ready and learner_ready %}
 <a class="fb-go" href="{{ pay_url }}">आगे बढ़ें · ₹{{ fee }}</a>
-{% else %}
+{% elif not ready %}
 <a class="fb-go" href="/profile">प्रोफाइल खोलो</a>
 <a class="fb-go fb-ghost" href="/documents">दस्तावेज़ खोलो</a>
 {% endif %}
@@ -997,6 +1143,12 @@ def register_apply_routes(app):
             number_ok=len(_saved_number(form["key"], choice["key"])) >= 4,
             fee=FEE_RUPEES,
             pay_url=url_for("other_fill_pay", form_key=form["key"], service=choice["key"]),
+            ask_learner=ask_learner,
+            learner_ready=learner_ready,
+            states=_LEARNER_STATES,
+            vehicles=[{"key": key, "label": label} for key, label in _LEARNER_VEHICLES],
+            auths=[{"key": key, "label": label} for key, label in _LEARNER_AUTH],
+            picked=picked,
             csrf_token=issue_csrf_token(),
         )
 
@@ -1239,8 +1391,21 @@ def register_apply_routes(app):
         slot = _slot()
         if slot is None:
             return redirect(url_for("profile_page"))
+        service = str(request.form.get("service") or "")
+        learner_choice = None
+        if form_key == "licence" and service == "learner":
+            learner_choice = _saved_learner_choice()
+            if not learner_choice.get("state"):
+                return redirect(url_for(
+                    "other_fill_check", form_key=form_key, service="learner"
+                ))
         try:
-            result = _site_fill(slot, form["url"], again=request.form.get("again") == "yes")
+            result = _site_fill(
+                slot,
+                form["url"],
+                again=request.form.get("again") == "yes",
+                learner_choice=learner_choice,
+            )
         except SlotAccessError as error:
             return render_template_string("<p>{{ message }}</p>", message=str(error)), 403
         except ValueError as error:

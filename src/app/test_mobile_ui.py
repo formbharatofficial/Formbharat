@@ -242,10 +242,59 @@ def test_licence_charge_starts_only_after_the_profile_is_ready(monkeypatch, tmp_
     ready = client.get("/other-fill/licence/check?service=learner")
     ready_page = ready.get_data(as_text=True)
     assert "जो इस काम में चाहिए वह सेव है" in ready_page
-    assert 'href="/other-fill/licence/pay?service=learner"' in ready_page
+    assert "कौन सी गाड़ी सीखनी है?" in ready_page
+    assert "बिना गियर की बाइक" in ready_page
+    assert "कार" in ready_page
+    assert "आधार से जाँच" in ready_page
+    assert "सारथी मोबाइल से जाँच" in ready_page
+    assert "जिला" in ready_page
+    assert 'href="/other-fill/licence/pay?service=learner"' not in ready_page
+    blocked_pay = client.get("/other-fill/licence/pay?service=learner")
+    assert blocked_pay.status_code == 302
+    token = BeautifulSoup(ready_page, "html.parser").find("input", {"name": "csrf_token"})["value"]
+    chosen = client.post(
+        "/other-fill/licence/check?service=learner",
+        data={
+            "csrf_token": token,
+            "learner_state": "Uttar Pradesh",
+            "learner_district": "Lucknow",
+            "learner_vehicle": "lmv",
+            "learner_auth": "aadhaar",
+        },
+    )
+    chosen_page = chosen.get_data(as_text=True)
+    assert 'href="/other-fill/licence/pay?service=learner"' in chosen_page
     pay = client.get("/other-fill/licence/pay?service=learner")
     pay_page = pay.get_data(as_text=True)
     assert pay.status_code == 200
     assert "https://sarathi.parivahan.gov.in/sarathiservice/stateSelection.do" in pay_page
     assert "फॉर्म भरो" in pay_page
     assert "लर्नर लाइसेंस" in pay_page
+    assert "Lucknow" in pay_page
+    assert "कार" in pay_page
+    assert "आधार से जाँच" in pay_page
+    assert "राज्य, जिला, गाड़ी और जाँच ऐप सरकारी पन्ने पर चुनेगा।" in pay_page
+    seen = {}
+
+    def fake_site_fill(slot, url, again=False, learner_choice=None):
+        seen["learner_choice"] = learner_choice
+        return {
+            "filled_count": 0,
+            "skipped_count": 0,
+            "verified_profile": True,
+            "review": {"proposed": []},
+            "attachments": [],
+        }
+
+    import app.apply_ui as apply_ui
+    monkeypatch.setattr(apply_ui, "_site_fill", fake_site_fill)
+    pay_token = BeautifulSoup(pay_page, "html.parser").find("input", {"name": "csrf_token"})["value"]
+    filled = client.post(
+        "/other-fill/licence/fill",
+        data={"csrf_token": pay_token, "service": "learner"},
+    )
+    assert filled.status_code == 200
+    assert seen["learner_choice"]["state"] == "Uttar Pradesh"
+    assert seen["learner_choice"]["district"] == "Lucknow"
+    assert seen["learner_choice"]["vehicle"] == "lmv"
+    assert seen["learner_choice"]["auth"] == "aadhaar"

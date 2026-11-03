@@ -568,3 +568,255 @@ def test_edge_session_reread_sees_a_field_added_on_the_open_page(tmp_path, monke
     assert "9876543210" in second["filled_html"]
     assert second["submitted"] is False
     assert second["verified_profile"] is True
+
+
+def test_logged_in_fill_still_sees_the_account_on_the_browser_thread(monkeypatch):
+    from flask import Flask, session
+
+    from app.ownership import current_user_id
+    from app.rendered_assist import run_local_assist
+
+    seen = {}
+
+    def remember(payload, sessions, browser_factory):
+        seen["user_id"] = current_user_id()
+        return {"success": True, "submitted": False}
+
+    monkeypatch.setattr("app.rendered_assist._run_local_assist", remember)
+    app = Flask(__name__)
+    app.secret_key = "test-secret"
+    with app.test_request_context():
+        session["user_id"] = 7
+        result = run_local_assist(
+            {"profile_id": 1, "action": "close"},
+            {},
+            lambda: None,
+        )
+    assert result["submitted"] is False
+    assert seen["user_id"] == 7
+
+
+def test_a_doubled_letter_in_the_district_still_finds_the_place():
+    from app.browser import _district_needles
+
+    assert _district_needles("fatehppur") == ["fatehppur", "fatehpur"]
+
+
+def test_contactless_popup_closes_and_the_learner_link_opens_the_name_page(tmp_path):
+    pytest.importorskip("playwright.sync_api", reason="Playwright is not installed")
+    from pathlib import Path
+
+    from app.browser import Browser, BrowserSession
+
+    if not Path(Browser._EDGE_EXECUTABLE).exists():
+        pytest.skip("Microsoft Edge is not installed")
+
+    (tmp_path / "step-two.html").write_text(
+        """
+        <body>
+          <p>Instructions for Application Submission</p>
+          <button type="button" onclick="location.href='step-three.html'">Continue</button>
+        </body>
+        """,
+        encoding="utf-8",
+    )
+    (tmp_path / "step-three.html").write_text(
+        "<body><p>Name of the Applicant</p><input id='applicant_name' name='applicant_name'></body>",
+        encoding="utf-8",
+    )
+    (tmp_path / "step-one.html").write_text(
+        """
+        <body>
+          <div id="menu" onclick="location.href='step-two.html'">
+            <span>Apply for Learner Licence</span>
+          </div>
+          <div id="shell">
+            <div id="header">
+              <span>Contactless Licence Services</span>
+              <img class="xmark" alt="" src="x.png">
+            </div>
+            <div>
+              <button type="button" onclick="sessionStorage.setItem('wrong','1')">ISSUE OF LEARNERS LICENCE</button>
+            </div>
+          </div>
+        </body>
+        """,
+        encoding="utf-8",
+    )
+    session = BrowserSession()
+    try:
+        session.open((tmp_path / "step-one.html").as_uri())
+        html = session.apply_learner_choices({
+            "state": "Uttar Pradesh",
+            "district": "fatehppur",
+            "vehicle": "lmv",
+            "auth": "sarathi",
+        })
+        wrong = session._page.evaluate("() => sessionStorage.getItem('wrong')")
+    finally:
+        session.close()
+
+    assert wrong is None
+    assert "Name of the Applicant" in html
+
+
+def test_ai_guide_closes_the_popup_and_opens_the_learner_page(tmp_path):
+    pytest.importorskip("playwright.sync_api", reason="Playwright is not installed")
+    from pathlib import Path
+
+    from app.browser import Browser, BrowserSession
+
+    if not Path(Browser._EDGE_EXECUTABLE).exists():
+        pytest.skip("Microsoft Edge is not installed")
+
+    (tmp_path / "step-two.html").write_text(
+        """
+        <body>
+          <p>Instructions for Application Submission</p>
+          <button type="button" onclick="location.href='step-three.html'">Continue</button>
+        </body>
+        """,
+        encoding="utf-8",
+    )
+    (tmp_path / "step-three.html").write_text(
+        "<body><label for='applicant_name'>Name of the Applicant</label><input id='applicant_name'></body>",
+        encoding="utf-8",
+    )
+    (tmp_path / "step-one.html").write_text(
+        """
+        <body>
+          <div id="menu" onclick="location.href='step-two.html'">Apply for Learner Licence</div>
+          <div id="shell" class="ui-dialog">
+            <button type="button" class="ui-dialog-titlebar-close" onclick="document.getElementById('shell').remove()">×</button>
+            <p>Contactless Licence Services</p>
+            <button type="button" onclick="sessionStorage.setItem('wrong','1')">ISSUE OF LEARNERS LICENCE</button>
+          </div>
+        </body>
+        """,
+        encoding="utf-8",
+    )
+
+    def decide(brief, profile, choice):
+        if brief.get("dialog") or brief.get("otp"):
+            return {"action": "close"} if brief.get("dialog") else {"action": "stop"}
+        labels = [str(item.get("label") or "") for item in brief.get("controls") or []]
+        if any(label.lower() == "apply for learner licence" for label in labels):
+            return {"action": "click", "target": "Apply for Learner Licence"}
+        if any(label.lower() == "continue" for label in labels):
+            return {"action": "click", "target": "Continue"}
+        if any(label.lower() == "name of the applicant" for label in labels):
+            return {"action": "type", "target": "Name of the Applicant", "profile_key": "name"}
+        return {"action": "stop"}
+
+    session = BrowserSession()
+    try:
+        session.open((tmp_path / "step-one.html").as_uri())
+        html = session.apply_ai_guide(
+            {"name": "Asha Singh"},
+            {"state": "Uttar Pradesh", "vehicle": "lmv", "auth": "sarathi"},
+            decide=decide,
+        )
+        typed = session._page.input_value("#applicant_name")
+        wrong = session._page.evaluate("() => sessionStorage.getItem('wrong')")
+    finally:
+        session.close()
+
+    assert wrong is None
+    assert "Name of the Applicant" in html
+    assert typed == "Asha Singh"
+
+
+def test_a_closed_edge_window_opens_again(tmp_path):
+    pytest.importorskip("playwright.sync_api", reason="Playwright is not installed")
+    from pathlib import Path
+
+    from app.browser import Browser, BrowserSession
+
+    if not Path(Browser._EDGE_EXECUTABLE).exists():
+        pytest.skip("Microsoft Edge is not installed")
+
+    page = tmp_path / "again.html"
+    page.write_text("<body><p>opened again</p></body>", encoding="utf-8")
+    session = BrowserSession()
+    try:
+        session.open(page.as_uri())
+        session._page.close()
+        html = session.open(page.as_uri())
+    finally:
+        session.close()
+
+    assert "opened again" in html
+
+
+def test_saved_state_is_chosen_even_when_it_is_past_the_first_options(tmp_path):
+    pytest.importorskip("playwright.sync_api", reason="Playwright is not installed")
+    from pathlib import Path
+
+    from app.browser import Browser, BrowserSession
+
+    if not Path(Browser._EDGE_EXECUTABLE).exists():
+        pytest.skip("Microsoft Edge is not installed")
+
+    options = ['<option>--Select State Name--</option>']
+    options.extend(f"<option>State {number}</option>" for number in range(30))
+    options.append("<option>UTTAR PRADESH</option>")
+    (tmp_path / "stateSelection.html").write_text(
+        "<body><select onchange=\"location.href='rto.html'\">"
+        + "".join(options)
+        + "</select></body>",
+        encoding="utf-8",
+    )
+    (tmp_path / "rto.html").write_text(
+        """
+        <body>
+          <label for="rto">RTO Office</label>
+          <select id="rto">
+            <option value="">Select</option>
+            <option>AGRA</option>
+            <option>FATEHPUR</option>
+          </select>
+        </body>
+        """,
+        encoding="utf-8",
+    )
+
+    def decide(brief, profile, choice):
+        return {"action": "stop"}
+
+    session = BrowserSession()
+    try:
+        session.open((tmp_path / "stateSelection.html").as_uri())
+        html = session.apply_ai_guide(
+            {"name": "Asha Singh"},
+            {"state": "Uttar Pradesh", "district": "fatehppur", "vehicle": "lmv", "auth": "sarathi"},
+            decide=decide,
+        )
+        chosen = session._page.evaluate("() => document.querySelector('#rto').value")
+    finally:
+        session.close()
+
+    assert "RTO Office" in html
+    assert chosen == "FATEHPUR"
+
+
+def test_edge_work_from_several_clicks_stays_on_one_thread():
+    import threading
+
+    from app.browser import browser_calls
+
+    seen = []
+
+    def mark():
+        seen.append(threading.get_ident())
+
+    browser_calls.call(mark)
+    workers = [
+        threading.Thread(target=lambda: browser_calls.call(mark))
+        for _ in range(4)
+    ]
+    for worker in workers:
+        worker.start()
+    for worker in workers:
+        worker.join()
+    assert len(seen) == 5
+    assert len(set(seen)) == 1

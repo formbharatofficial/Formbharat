@@ -1,4 +1,60 @@
+import re
+
 from bs4 import BeautifulSoup
+
+
+_PERSON = {"relation", "father", "mother", "applicant", "guardian", "spouse", "husband", "wife"}
+_PIECE = {"first", "middle", "last", "full", "name", "surname", "new"}
+
+
+def _caption_text(value):
+    return " ".join(str(value or "").split())
+
+
+def _caption_tokens(value):
+    return {part for part in re.split(r"[^a-z0-9]+", _caption_text(value).lower()) if part}
+
+
+def _weak_caption(value):
+    tokens = _caption_tokens(value)
+    return not tokens or tokens <= _PIECE
+
+
+def _same_row_caption(tag):
+    row = tag.find_parent("tr")
+    if row is None:
+        return ""
+    for cell in row.find_all(["th", "td"], recursive=False):
+        if tag in cell.descendants:
+            continue
+        text = _caption_text(cell.get_text(" ", strip=True))
+        if text and not _weak_caption(text):
+            return text[:120]
+    return ""
+
+
+def _previous_caption(tag):
+    for prev in tag.find_all_previous(string=True):
+        parent = getattr(prev, "parent", None)
+        if parent is not None and parent.name in {"script", "style", "option"}:
+            continue
+        text = _caption_text(prev)
+        if not text or len(text) > 80 or _weak_caption(text):
+            continue
+        return text[:120]
+    return ""
+
+
+def _group_for(tag, open_person):
+    """Use the row caption, and carry Relation onto the name boxes beside it."""
+    own = _same_row_caption(tag) or _previous_caption(tag)
+    if own and not _weak_caption(own) and (_caption_tokens(own) & _PERSON):
+        open_person = own
+    elif own and not _weak_caption(own):
+        open_person = ""
+    if _weak_caption(own) and open_person:
+        return open_person, open_person
+    return own, open_person
 
 
 def _user_controls(form):
@@ -33,6 +89,7 @@ class FormReader:
         soup = BeautifulSoup(html, "html.parser")
 
         fields = []
+        open_person = ""
 
         for tag in soup.find_all(["input", "textarea", "select"]):
             if str(tag.get("type") or "").lower() in {
@@ -70,7 +127,10 @@ class FormReader:
                     field["label"] = lbl.get_text(strip=True)
 
             if not field["label"]:
-                field["label"] = field["name"]
+                field["label"] = field["placeholder"] or field["name"]
+
+            group, open_person = _group_for(tag, open_person)
+            field["group"] = group
 
             fieldset = tag.find_parent("fieldset")
             legend = ""

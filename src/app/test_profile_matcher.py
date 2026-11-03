@@ -253,3 +253,66 @@ def test_otp_and_captcha_are_always_blocked():
     assert all(field["matched"] is False for field in result)
     assert all(field["profile_value"] is None for field in result)
     assert all(field["match_confidence"] == "blocked" for field in result)
+
+
+def test_a_split_name_and_dated_box_use_the_saved_pieces():
+    profile = {
+        "name": "Asha Kumari Singh",
+        "father_name": "Ajit Kumar",
+        "dob": "1990-01-15",
+        "district": "fatehppur",
+        "gender": "female",
+    }
+    fields = [
+        {"id": "first", "label": "", "placeholder": "FIRST NAME", "group": "Name of the Applicant", "name": "first"},
+        {"id": "middle", "label": "", "placeholder": "MIDDLE NAME", "group": "Name of the Applicant", "name": "middle"},
+        {"id": "last", "label": "", "placeholder": "LAST NAME", "group": "Name of the Applicant", "name": "last"},
+        {"id": "full", "label": "", "placeholder": "FULL NAME", "group": "Full Name as per Records", "name": "full"},
+        {"id": "rel_first", "label": "", "placeholder": "FIRST NAME", "group": "Relation", "name": "rel_first"},
+        {"id": "dob", "label": "Date of Birth", "placeholder": "DD-MM-YYYY", "name": "dob"},
+        {"id": "rto", "label": "RTO Office", "name": "rto", "type": "select"},
+        {"id": "sex", "label": "Female", "group": "Gender", "name": "sex", "type": "radio"},
+    ]
+
+    result = {field["id"]: field for field in match_profile_to_fields(fields, profile)}
+
+    assert result["first"]["profile_value"] == "Asha"
+    assert result["middle"]["profile_value"] == "Kumari"
+    assert result["last"]["profile_value"] == "Singh"
+    assert result["full"]["profile_value"] == "Asha Kumari Singh"
+    assert result["rel_first"]["profile_value"] == "Ajit"
+    assert result["dob"]["profile_value"] == "15-01-1990"
+    assert result["rto"]["profile_key"] == "district"
+    assert result["sex"]["profile_value"] == "Female"
+
+
+def test_a_relation_row_gets_the_father_and_the_address_is_split():
+    profile = {
+        "name": "shiv singh",
+        "father_name": "gulab singh",
+        "address": "village-saidpur,post-dampur",
+        "pincode": "212641",
+        "district": "fatehpur",
+    }
+    fields = [
+        {"id": "app_first", "label": "", "placeholder": "FIRST NAME", "group": "Name of the Applicant", "name": "app_first"},
+        {"id": "rel_first", "label": "", "placeholder": "FIRST NAME", "group": "Relation", "name": "rel_first"},
+        {"id": "rel_last", "label": "", "placeholder": "LAST NAME", "group": "Relation", "name": "rel_last"},
+        {"id": "house", "label": "", "placeholder": "HOUSE/DOOR/FLAT NO", "group": "House/Door/FlatNo", "name": "house"},
+        {"id": "street", "label": "", "placeholder": "STREET", "group": "Street/Locality/Police Station", "name": "street"},
+        {"id": "pin", "label": "", "placeholder": "PINCODE", "group": "Pincode", "name": "officePin"},
+        {"id": "tehsil", "label": "Tehsil", "name": "tehsil", "type": "select"},
+        {"id": "birth", "label": "Place of Birth", "name": "birth"},
+    ]
+
+    result = {field["id"]: field for field in match_profile_to_fields(fields, profile)}
+
+    assert result["app_first"]["profile_value"] == "shiv"
+    assert result["rel_first"]["profile_key"] == "father_name"
+    assert result["rel_first"]["profile_value"] == "gulab"
+    assert result["rel_last"]["profile_value"] == "singh"
+    assert result["house"]["profile_value"] == "village-saidpur"
+    assert result["street"]["profile_value"] == "post-dampur"
+    assert result["pin"]["profile_value"] == "212641"
+    assert result["tehsil"]["matched"] is False
+    assert result["birth"]["matched"] is False

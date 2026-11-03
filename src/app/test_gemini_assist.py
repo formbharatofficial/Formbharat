@@ -89,3 +89,22 @@ def test_missing_key_does_not_call_the_network(monkeypatch):
 
     assert name["profile_value"] == "Asha"
     assert name["matched"] is True
+
+
+def test_a_relation_box_keeps_the_father_when_the_model_says_name():
+    box = _field(id="rel_first", label="", placeholder="FIRST NAME", group="Relation")
+
+    def ask(kind, fields, keys):
+        if kind == "plan":
+            return [{"id": "rel_first", "action": "fill"}]
+        assert fields[0]["group"] == "Relation"
+        return [{"id": "rel_first", "profile_key": "name"}]
+
+    assist_fields(
+        [box],
+        {"name": "shiv singh", "father_name": "gulab singh"},
+        ask=ask,
+    )
+
+    assert box["profile_key"] == "father_name"
+    assert box["profile_value"] == "gulab"

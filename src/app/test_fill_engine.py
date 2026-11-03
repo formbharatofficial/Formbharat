@@ -237,3 +237,19 @@ def test_unknown_select_option_is_not_reported_as_filled():
 
     assert result["filled"] == []
     assert result["skipped"] == [{"field": "category", "reason": "option not found"}]
+
+
+def test_a_doubled_letter_still_selects_the_office():
+    html = """
+    <select id="rto" name="rto">
+      <option value="">Select</option>
+      <option value="UP01">AGRA</option>
+      <option value="UP32">FATEHPUR</option>
+    </select>
+    """
+    result = fill_form(html, [
+        _field(name="rto", id="rto", type="select", profile_key="district", profile_value="fatehppur"),
+    ])
+
+    assert result["filled_count"] == 1
+    assert 'value="UP32" selected' in result["html"] or 'selected="True"' in result["html"]

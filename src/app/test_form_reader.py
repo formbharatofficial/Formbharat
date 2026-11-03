@@ -187,3 +187,37 @@ def test_fieldset_legend_is_kept_without_changing_the_field():
     structure = reader.read_structure(html)
     assert structure["forms"][0]["user_controls"][0]["type"] == "reset"
     assert structure["forms"][0]["user_controls"][0]["control"] == "user"
+
+
+def test_a_relation_row_keeps_its_own_caption():
+    reader = FormReader()
+    html = """
+    <form>
+      <table>
+        <tr>
+          <td>Name of the Applicant</td>
+          <td><input name="app_first" placeholder="FIRST NAME"></td>
+        </tr>
+        <tr>
+          <td>Relation <select name="rel"><option>Father</option></select></td>
+          <td><input name="rel_first" placeholder="FIRST NAME"></td>
+        </tr>
+        <tr>
+          <td></td>
+          <td><input name="rel_next" placeholder="LAST NAME"></td>
+        </tr>
+      </table>
+      <div>Name of the Applicant</div>
+      <input name="div_app" placeholder="FIRST NAME">
+      <div>Relation</div>
+      <input name="div_rel" placeholder="FIRST NAME">
+    </form>
+    """
+
+    result = {field["name"]: field["group"] for field in reader.read(html)}
+
+    assert "Applicant" in result["app_first"]
+    assert "Relation" in result["rel_first"]
+    assert "Relation" in result["rel_next"] or "Father" in result["rel_next"]
+    assert "Applicant" in result["div_app"]
+    assert "Relation" in result["div_rel"]
