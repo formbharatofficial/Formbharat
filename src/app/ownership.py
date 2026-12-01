@@ -1,10 +1,10 @@
 """Profile-slot ownership.
 
 A new account does not receive a filled slot. Opening My Profile gives
-that account the first blank slot. A slot that already has profile,
-document, or application data stays locked. The manual claim code is only
-for an explicitly confirmed empty-slot claim and is not stored in the
-repository.
+that account an already-owned slot, or the first blank slot. A slot that
+already has profile, document, or application data stays locked unless the
+user explicitly adopts it. The manual claim code is only for an explicitly
+confirmed empty-slot claim and is not stored in the repository.
 """
 
 import os
@@ -12,6 +12,7 @@ import secrets
 import sqlite3
 
 from app.profile import (
+    MAX_PROFILES,
     PROFILE_FIELDS,
     _validate_profile_id,
     init_db,
@@ -37,6 +38,12 @@ def current_user_id():
     user_id = session.get("user_id")
     if isinstance(user_id, bool) or not isinstance(user_id, int) or user_id < 1:
         return None
+    token = session.get("auth_token")
+    if not isinstance(token, str) or not token.strip():
+        return None
+    from app.accounts import session_is_active
+    if not session_is_active(user_id, token):
+        return None
     return user_id
 
 
@@ -61,9 +68,10 @@ def assert_slot_access(profile_id):
     owner = profile_owner(profile_id)
     user_id = current_user_id()
     if user_id is None:
-        if owner is not None:
-            raise SlotAccessError("This profile slot belongs to an account.")
-        return
+        from flask import has_request_context
+        if not has_request_context() and owner is None:
+            return
+        raise SlotAccessError("Login is required to access a profile slot.")
     if owner != user_id:
         raise SlotAccessError(
             "This profile slot is not available to this account."
@@ -119,8 +127,10 @@ def slot_has_private_data(profile_id):
     finally:
         connection.close()
     if row is not None:
+        from app.profile_crypto import reveal_profile_value
+
         for field in PROFILE_FIELDS:
-            value = str(row[field] or "").strip()
+            value = reveal_profile_value(field, row[field]).strip()
             if field == "country" and value in {"", "in"}:
                 continue
             if value:
@@ -134,17 +144,48 @@ def slot_has_private_data(profile_id):
     )
 
 
-def owned_slot_for_session():
-    """One profile for now. Multi-profile slots stay closed."""
-    user_id = current_user_id()
-    if user_id is None:
-        raise SlotAccessError("Login is required.")
-    profile_id = 1
-    owner = profile_owner(profile_id)
-    if owner == user_id:
+def slots_owned_by(user_id):
+    """Return profile ids owned by this account, lowest id first."""
+    if isinstance(user_id, bool) or not isinstance(user_id, int) or user_id < 1:
+        return []
+    init_db()
+    connection = sqlite3.connect(_db_path())
+    try:
+        rows = connection.execute(
+            """
+            SELECT id FROM profile
+            WHERE owner_user_id = ?
+            ORDER BY id
+            """,
+            (user_id,),
+        ).fetchall()
+    finally:
+        connection.close()
+    owned = []
+    for row in rows:
+        try:
+            profile_id = int(row[0])
+        except (TypeError, ValueError):
+            continue
+        if 1 <= profile_id <= MAX_PROFILES:
+            owned.append(profile_id)
+    return owned
+
+
+def _first_empty_slot():
+    """First slot with no owner and no private data, or None."""
+    for profile_id in range(1, MAX_PROFILES + 1):
+        if profile_owner(profile_id) is not None:
+            continue
+        if slot_has_private_data(profile_id):
+            continue
         return profile_id
-    if owner is not None or slot_has_private_data(profile_id):
-        raise SlotAccessError("This profile belongs to another account.")
+    return None
+
+
+def _attach_empty_slot(profile_id, user_id):
+    """Own one empty slot. Never overwrites another account's owner_user_id."""
+    _validate_profile_id(profile_id)
     init_db()
     connection = sqlite3.connect(_db_path())
     try:
@@ -160,7 +201,30 @@ def owned_slot_for_session():
         connection.commit()
     finally:
         connection.close()
+
+
+def owned_slot_for_session():
+    """Active profile for this login: an owned slot, else the first blank slot.
+
+    Legacy/filled slots without this account's owner stay locked. They are not
+    reassigned here — Account adopt/claim remains the only attach path.
+    """
+    user_id = current_user_id()
+    if user_id is None:
+        raise SlotAccessError("Login is required.")
+    owned = slots_owned_by(user_id)
+    if owned:
+        return owned[0]
+    profile_id = _first_empty_slot()
+    if profile_id is None:
+        raise SlotAccessError("This profile belongs to another account.")
+    if slot_has_private_data(profile_id) or profile_owner(profile_id) is not None:
+        raise SlotAccessError("This profile belongs to another account.")
+    _attach_empty_slot(profile_id, user_id)
     if profile_owner(profile_id) != user_id:
+        owned = slots_owned_by(user_id)
+        if owned:
+            return owned[0]
         raise SlotAccessError("This profile belongs to another account.")
     return profile_id
 

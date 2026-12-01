@@ -16,9 +16,14 @@ def test_official_notices_save_once(monkeypatch, tmp_path):
     links = {item["official_link"] for item in saved}
     assert "https://www.rrbapply.gov.in/" in links
     assert "https://ssc.gov.in/" not in links
-    open_titles = {item["title"] for item in saved if item["status"] == "open"}
-    assert any("CEN 08/2026" in title for title in open_titles)
-    assert any("CEN 06/2026" in title for title in open_titles)
+    cen_06 = next(item for item in saved if "CEN 06/2026" in item["title"])
+    cen_08 = next(item for item in saved if "CEN 08/2026" in item["title"])
+    assert cen_06["application_end"] == "2026-11-06"
+    assert cen_08["application_end"] == "2026-11-25"
+    assert cen_06["trust_status"] == "curated"
+    assert cen_08["trust_status"] == "curated"
+    assert all(item["trust_status"] == "curated" for item in saved)
+    assert all(item["trust_status"] != "verified" for item in saved)
     assert all(item["registration_board"] in {"ssc", "rrb", "none"} for item in saved)
     result_titles = {item["title"] for item in saved if "Result" in item["title"]}
     assert any("Constable GD 2026" in title for title in result_titles)
@@ -31,7 +36,7 @@ def test_official_notices_save_once(monkeypatch, tmp_path):
     assert "https://nta.ac.in/Download/Notice/Notice_20261024220013.pdf" in links
     assert any("Outsourcing" in item["title"] for item in saved)
 
-    vacancy.create_vacancy(
+    user_id = vacancy.create_vacancy(
         "RRB NTPC 2026",
         "Railway",
         official_link="https://www.rrbapply.gov.in/",
@@ -42,6 +47,10 @@ def test_official_notices_save_once(monkeypatch, tmp_path):
         item for item in vacancy.list_vacancies()
         if item["official_link"] == "https://www.rrbapply.gov.in/"
     ]
-    assert len(refreshed) == 1
-    assert refreshed[0]["application_end"] == "2026-11-06"
-    assert "CEN 06/2026" in refreshed[0]["title"]
+    assert len(refreshed) == 2
+    kept = vacancy.get_vacancy(user_id)
+    assert kept["title"] == "RRB NTPC 2026"
+    assert kept["trust_status"] == "unverified"
+    curated = next(item for item in refreshed if "CEN 06/2026" in item["title"])
+    assert curated["application_end"] == "2026-11-06"
+    assert curated["id"] != user_id

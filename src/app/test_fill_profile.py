@@ -52,3 +52,40 @@ def test_extracted_document_json_supplies_the_numbers(monkeypatch, tmp_path):
     monkeypatch.setattr(document_vault, "DB_PATH", str(db))
 
     assert saved_identity_numbers(1) == {"pan_number": "ABCDE1234F"}
+
+
+def test_required_encryption_does_not_fill_from_legacy_ocr(monkeypatch, tmp_path):
+    import sqlite3
+
+    from app import document_vault
+    from app.document_encryption import protect_text
+
+    monkeypatch.setenv("FORMBHARAT_DOCUMENT_KEY", "22" * 32)
+    monkeypatch.setenv("FORMBHARAT_REQUIRE_DOCUMENT_ENCRYPTION", "1")
+    db = tmp_path / "docs.db"
+    connection = sqlite3.connect(db)
+    connection.execute(
+        """
+        CREATE TABLE documents (
+            id INTEGER PRIMARY KEY,
+            profile_id INTEGER,
+            extracted_data TEXT
+        )
+        """
+    )
+    connection.execute(
+        "INSERT INTO documents (profile_id, extracted_data) VALUES (?, ?)",
+        (1, '{"pan_number": "ABCDE1234F"}'),
+    )
+    connection.execute(
+        "INSERT INTO documents (profile_id, extracted_data) VALUES (?, ?)",
+        (1, protect_text('{"aadhaar_number": "123412341234"}')),
+    )
+    connection.commit()
+    connection.close()
+    monkeypatch.setattr(document_vault, "DB_PATH", str(db))
+
+    found = saved_identity_numbers(1)
+    assert "pan_number" not in found
+    assert found["aadhaar_number"] == "123412341234"
+    assert "ABCDE1234F" not in str(found)

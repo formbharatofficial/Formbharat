@@ -1,4 +1,5 @@
 import importlib.util
+import sqlite3
 from pathlib import Path
 
 import pytest
@@ -32,11 +33,27 @@ def main(monkeypatch, tmp_path):
     spec.loader.exec_module(loaded)
     loaded.app.config["TESTING"] = True
     verified_profile.init_verified_profile_db()
+    profile_module.save_profile({}, 1)
+    connection = sqlite3.connect(db)
+    try:
+        connection.execute("UPDATE profile SET owner_user_id = 41 WHERE id = 1")
+        connection.commit()
+    finally:
+        connection.close()
     return loaded
 
 
 def _post(main, payload):
-    return main.app.test_client().post("/analyze", json=payload)
+    client = _signed_client(main)
+    return client.post("/analyze", json=payload)
+
+
+def _signed_client(main):
+    client = main.app.test_client()
+    from app.testing_access import bind_test_session
+    with client.session_transaction() as session:
+        bind_test_session(session, 41)
+    return client
 
 
 def test_analyze_rejects_missing_empty_and_non_string_html(main):
@@ -92,7 +109,7 @@ def test_analyze_ignores_request_profile_without_a_verified_profile(main):
 def test_saved_profile_page_fills_the_local_name_field(main):
     from bs4 import BeautifulSoup
 
-    client = main.app.test_client()
+    client = _signed_client(main)
     page = client.get("/profile")
     token = BeautifulSoup(page.get_data(as_text=True), "html.parser").find(
         "input",

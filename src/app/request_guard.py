@@ -14,6 +14,8 @@ from flask import jsonify, request, session
 
 
 _UNSAFE = {"POST", "PUT", "PATCH", "DELETE"}
+_JSON_BODY_LIMIT = 1_000_000
+_UPLOAD_BODY_LIMIT = 12 * 1024 * 1024
 
 
 def issue_csrf_token():
@@ -121,8 +123,18 @@ def install_request_guard(app):
 
     @app.before_request
     def _guard_request():
+        production = os.environ.get("FORMBHARAT_ENV", "").strip().lower() == "production"
+        app.config["SESSION_COOKIE_SECURE"] = True if production else bool(request.is_secure)
         if request.method not in _UNSAFE:
             return None
+        length = request.content_length
+        if isinstance(length, int) and length > 0:
+            limit = _UPLOAD_BODY_LIMIT if _form_request() else _JSON_BODY_LIMIT
+            if length > limit:
+                return jsonify({
+                    "success": False,
+                    "error": "request is too large",
+                }), 413
         if not _same_origin():
             return jsonify({
                 "success": False,
@@ -143,6 +155,17 @@ def install_request_guard(app):
     @app.get("/api/csrf")
     def csrf_token():
         return jsonify({"success": True, "token": issue_csrf_token()})
+
+    if os.environ.get("FORMBHARAT_ENV", "").strip().lower() == "production":
+        @app.after_request
+        def _production_headers(response):
+            response.headers.setdefault("X-Content-Type-Options", "nosniff")
+            response.headers.setdefault("X-Frame-Options", "DENY")
+            # same-origin still omits Referer on cross-site requests.
+            # no-referrer makes browsers send Origin: null on form posts.
+            response.headers.setdefault("Referrer-Policy", "same-origin")
+            response.headers.setdefault("Cache-Control", "no-store")
+            return response
 
 
 def attach_csrf(client):

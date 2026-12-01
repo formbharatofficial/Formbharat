@@ -201,6 +201,83 @@ def fill_form(html, matched_fields):
             _skip(skipped, field, "unsafe control")
             continue
 
+        cells = field.get("cells") if isinstance(field.get("cells"), list) else []
+        if len(cells) >= 2:
+            from app.character_groups import cell_characters
+
+            chars = cell_characters(value, len(cells))
+            if chars is None:
+                _skip(skipped, field, "value does not fit the character cells")
+                continue
+            missing = False
+            for index, cell in enumerate(cells):
+                cell_tag = _find_tag(
+                    soup,
+                    str(cell.get("id") or ""),
+                    str(cell.get("name") or ""),
+                    "text",
+                    "",
+                )
+                if (
+                    cell_tag is None
+                    or _is_unsafe_control(cell_tag)
+                    or _tag_security(cell_tag, soup)
+                ):
+                    missing = True
+                    break
+                piece = chars[index] if index < len(chars) else ""
+                cell_tag["value"] = piece
+            if missing:
+                _skip(skipped, field, "character cell not found")
+                continue
+            filled.append({
+                "field": field_name or field_id,
+                "profile_key": field.get("profile_key"),
+                "value": "".join(chars),
+            })
+            continue
+
+        options = field.get("options") if isinstance(field.get("options"), list) else []
+        if str(field.get("type") or "").lower() == "radio" and len(options) >= 2:
+            wanted = str(value or "").strip().lower()
+            chosen = None
+            for option in options:
+                if not isinstance(option, dict):
+                    continue
+                names = {
+                    str(option.get("label") or "").strip().lower(),
+                    str(option.get("value") or "").strip().lower(),
+                }
+                if wanted and wanted in names:
+                    if chosen is not None:
+                        chosen = None
+                        break
+                    chosen = option
+            if chosen is None:
+                _skip(skipped, field, "option not found")
+                continue
+            choice = _find_tag(
+                soup,
+                str(chosen.get("id") or ""),
+                str(chosen.get("name") or ""),
+                "radio",
+                str(chosen.get("value") or ""),
+            )
+            if choice is None or _tag_security(choice, soup):
+                _skip(skipped, field, "option not found")
+                continue
+            if choice.get("name"):
+                for sibling in soup.find_all("input", attrs={"name": choice.get("name")}):
+                    if str(sibling.get("type") or "").lower() == "radio":
+                        sibling.attrs.pop("checked", None)
+            choice["checked"] = True
+            filled.append({
+                "field": field_name or field_id,
+                "profile_key": field.get("profile_key"),
+                "value": value,
+            })
+            continue
+
         tag_name = tag.name.lower()
         tag_type = str(tag.get("type") or "").lower()
 
@@ -209,6 +286,13 @@ def fill_form(html, matched_fields):
         # ------------------------------------------
 
         if tag_name == "select":
+            selected = tag.find("option", selected=True)
+            if selected is not None and (
+                _same_text(selected.get_text(" ", strip=True), value)
+                or _same_text(selected.get("value", ""), value)
+            ):
+                _skip(skipped, field, "already shown")
+                continue
             if not _select_matching_option(tag, value):
                 _skip(skipped, field, "option not found")
                 continue
@@ -256,6 +340,10 @@ def fill_form(html, matched_fields):
         elif tag_name == "textarea" or (
             tag_name == "input" and tag_type in SAFE_TEXT_TYPES
         ):
+            current = tag.get_text(" ", strip=True) if tag_name == "textarea" else tag.get("value", "")
+            if _same_text(current, value):
+                _skip(skipped, field, "already shown")
+                continue
             tag["value"] = str(value)
 
             if tag_name == "textarea":

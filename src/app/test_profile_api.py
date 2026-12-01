@@ -1,5 +1,6 @@
 from flask import Flask
 import pytest
+import sqlite3
 
 from app import profile
 from app.profile_ui import register_profile_ui
@@ -7,11 +8,32 @@ from app.profile_ui import register_profile_ui
 
 @pytest.fixture
 def client(monkeypatch, tmp_path):
-    monkeypatch.setattr(profile, "DB_PATH", tmp_path / "formbharat.db")
+    database = tmp_path / "formbharat.db"
+    monkeypatch.setattr(profile, "DB_PATH", database)
     app = Flask(__name__)
     app.config["TESTING"] = True
+    app.secret_key = "profile-api-test"
     register_profile_ui(app)
-    return app.test_client()
+    profile.init_db()
+    for slot in (1, 2):
+        profile.save_profile({}, slot)
+    connection = sqlite3.connect(database)
+    try:
+        connection.execute("UPDATE profile SET owner_user_id = 101 WHERE id IN (1,2)")
+        connection.commit()
+    finally:
+        connection.close()
+    result = app.test_client()
+    from app.testing_access import bind_test_session
+    with result.session_transaction() as session:
+        bind_test_session(session, 101)
+    return result
+
+
+def test_anonymous_profile_read_and_write_are_rejected(client):
+    anonymous = client.application.test_client()
+    assert anonymous.get("/api/profile/1").status_code == 403
+    assert anonymous.post("/api/profile/1", json={"name": "No access"}).status_code == 403
 
 
 def _profile_data(number):

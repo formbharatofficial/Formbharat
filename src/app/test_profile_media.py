@@ -37,7 +37,9 @@ def _client(monkeypatch, tmp_path):
     main_module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(main_module)
     from app.request_guard import attach_csrf
-    return attach_csrf(main_module.app.test_client())
+    from app.testing_access import own_test_profiles, sign_in_test_client
+    own_test_profiles(db, (1,), user_id=51)
+    return sign_in_test_client(attach_csrf(main_module.app.test_client()), 51)
 
 
 def test_photo_and_signature_are_separate_media_types(monkeypatch, tmp_path):

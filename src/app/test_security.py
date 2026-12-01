@@ -31,6 +31,9 @@ def _load_main(module_name, monkeypatch, db, storage):
     loaded = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(loaded)
     loaded.app.config["TESTING"] = True
+    loaded.app.secret_key = "security-test"
+    from app.testing_access import own_test_profiles
+    own_test_profiles(db, (1,), user_id=81)
     return loaded
 
 
@@ -46,10 +49,13 @@ def _document_client(monkeypatch, tmp_path, saved_profile_ids=(1,)):
 
     app = Flask(__name__)
     app.config["TESTING"] = True
+    app.secret_key = "security-document-test"
     document_vault.register_document_vault(app)
     document_vault.register_document_vault_ui(app)
     from app.request_guard import attach_csrf
-    return attach_csrf(app.test_client())
+    from app.testing_access import own_test_profiles, sign_in_test_client
+    own_test_profiles(db_path, saved_profile_ids, user_id=81)
+    return sign_in_test_client(attach_csrf(app.test_client()), 81)
 
 
 _SIGNATURES = {
@@ -98,7 +104,8 @@ def test_analyze_rejects_bool_and_float_profile_ids(monkeypatch, tmp_path):
         db,
         tmp_path / "documents",
     )
-    client = main.app.test_client()
+    from app.testing_access import sign_in_test_client
+    client = sign_in_test_client(main.app.test_client(), 81)
 
     for profile_id in (True, False, 1.9):
         response = client.post(
@@ -128,12 +135,14 @@ def test_vacancy_alert_rejects_non_integer_profile_ids(monkeypatch, tmp_path):
         organization="Org",
         official_link="https://example.gov.in/secure",
     )
-    client = _load_main(
+    loaded = _load_main(
         "formbharat_security_vacancy",
         monkeypatch,
         db,
         tmp_path / "documents",
-    ).app.test_client()
+    )
+    from app.testing_access import sign_in_test_client
+    client = sign_in_test_client(loaded.app.test_client(), 81)
 
     for profile_id in (True, False, 1.9, "1"):
         response = client.post(
@@ -153,8 +162,7 @@ def test_vacancy_alert_rejects_non_integer_profile_ids(monkeypatch, tmp_path):
     assert malformed.status_code == 400
     assert "profile_id" in malformed.get_json()["error"]
     isolated = client.get("/api/vacancy-alerts/2")
-    assert isolated.status_code == 200
-    assert isolated.get_json()["alerts"] == []
+    assert isolated.status_code == 403
 
 
 def test_application_api_rejects_non_integer_vacancy_ids(monkeypatch, tmp_path):
@@ -167,12 +175,14 @@ def test_application_api_rejects_non_integer_vacancy_ids(monkeypatch, tmp_path):
     monkeypatch.setattr(profile, "DB_PATH", db)
     profile.save_profile({"name": "User One"}, 1)
     vacancy.init_vacancy_db()
-    client = _load_main(
+    loaded = _load_main(
         "formbharat_security_applications",
         monkeypatch,
         db,
         tmp_path / "documents",
-    ).app.test_client()
+    )
+    from app.testing_access import sign_in_test_client
+    client = sign_in_test_client(loaded.app.test_client(), 81)
 
     for vacancy_id in (True, False, 1.9, 0, -1):
         response = client.post(

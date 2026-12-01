@@ -79,11 +79,22 @@ def ocr_pdf(file_path):
         return "\n\n".join(text).strip()
 
 
+def readable_suffix(file_path):
+    """Return the document suffix, including an upload temp name ending in .png.upload."""
+    name = os.path.basename(str(file_path or "")).lower()
+    if name.endswith(".upload"):
+        name = name[: -len(".upload")]
+    suffix = os.path.splitext(name)[1]
+    if suffix in {".pdf", ".jpg", ".jpeg", ".png"}:
+        return suffix
+    return ""
+
+
 def extract_text(file_path):
     if not os.path.exists(file_path):
         raise FileNotFoundError(file_path)
 
-    extension = os.path.splitext(file_path)[1].lower()
+    extension = readable_suffix(file_path)
 
     if extension in {".jpg", ".jpeg", ".png"}:
         return ocr_image(file_path)

@@ -1,6 +1,24 @@
 import queue
 import re
+import secrets
+import tempfile
 import threading
+from pathlib import Path
+from urllib.parse import urljoin, urlsplit
+
+from app.safety_controller import (
+    FINAL_CUE_PATTERN,
+    PROTECTED_CONTEXT_PATTERN,
+    ActionGateway,
+    _plain_path,
+    handoff_reason,
+    network_decision,
+    new_network_permit,
+    permits_page_update,
+)
+
+_NAVIGATION_ACTIONS = {"click", "close"}
+_FIELD_ACTIONS = {"type", "select", "check", "attach"}
 
 
 class BrowserCaller:
@@ -60,6 +78,18 @@ def _district_needles(value):
     return needles
 
 
+def _same_value(observed, expected, fold=False):
+    """Whether the page already shows the value; choices ignore doubled letters."""
+    if observed is None:
+        return False
+    seen = " ".join(str(observed).split()).casefold()
+    want = " ".join(str(expected).split()).casefold()
+    if fold:
+        seen = re.sub(r"(.)\1+", r"\1", seen)
+        want = re.sub(r"(.)\1+", r"\1", want)
+    return seen == want
+
+
 class Browser:
     """Open a URL in Chromium and return the rendered page HTML.
 
@@ -102,6 +132,41 @@ class BrowserSession:
         self._page = None
         self._prepared_dirs = []
         self.url = None
+        self._handoff_required = False
+        self._handoff_origin = ""
+        self._actor = "ai"
+        self._handoff_secret = secrets.token_hex(16)
+        self._pause_reason = ""
+        self._planned_url = None
+        self._planned_marker = None
+        self._network_blocked = False
+        self._submission_blocked = False
+        self._network_permit = None
+        self._opening = False
+        self._opening_used = False
+        self._context = None
+        self._satisfied = []
+        self._skipped = []
+        self._registration_done = set()
+        self.registration_note = ""
+
+    def field_report(self):
+        """Fields left as they were: already correct, or skipped with a reason."""
+        return {"satisfied": list(self._satisfied), "skipped": list(self._skipped)}
+
+    def _reset_report(self):
+        self._satisfied = []
+        self._skipped = []
+
+    def _skip(self, target, reason):
+        entry = {"field": str(target or "")[:80], "reason": reason, "message": handoff_reason(reason)}
+        if entry not in self._skipped:
+            self._skipped.append(entry)
+
+    def _mark_satisfied(self, target):
+        field = str(target or "")[:80]
+        if field not in self._satisfied:
+            self._satisfied.append(field)
 
     def _browser_alive(self):
         try:
@@ -119,6 +184,7 @@ class BrowserSession:
         playwright = self._playwright
         self._browser = None
         self._page = None
+        self._context = None
         self._playwright = None
         try:
             if browser is not None:
@@ -140,11 +206,717 @@ class BrowserSession:
             headless=str(self.url or "").lower().startswith("file:"),
             executable_path=Browser._EDGE_EXECUTABLE,
         )
-        self._page = self._browser.new_page()
+        self._context = self._browser.new_context(service_workers="block")
+        self._context.route("**/*", self._guard_network_request)
+        if not hasattr(self._context, "route_web_socket"):
+            raise RuntimeError("Browser network guard requires Playwright WebSocket routing support")
+        self._context.route_web_socket("**/*", self._guard_web_socket)
+        self._page = self._context.new_page()
+        secret = self._handoff_secret
+        self._page.add_init_script("""
+            (() => {
+                const secret = "%s";
+                let humanHandoff = false;
+                let resumeRequested = false;
+                window.__fbSafetyActive = true;
+                const formPermitted = (form) => {
+                    if (humanHandoff || !form || form.getAttribute("data-fb-permit") !== "1") return false;
+                    form.removeAttribute("data-fb-permit");
+                    return true;
+                };
+                const explain = () => {
+                    window.__fbSafetyStop = "Automation cannot submit this form.";
+                };
+                const token = (text, word) => new RegExp("(^|[^a-z])" + word + "([^a-z]|$)").test(text);
+                // During handoff the person owns the page: allow Submit except payment/password/final.
+                // CAPTCHA/OTP forms are included; intermediate choice Submit must also work.
+                const humanMaySubmit = (form) => {
+                    if (!humanHandoff || !form || !form.querySelectorAll) return false;
+                    const bits = [form.getAttribute("action") || "", form.id || "", form.getAttribute("name") || ""];
+                    form.querySelectorAll("input, button, textarea").forEach((el) => {
+                        bits.push(el.name || "", el.id || "", el.getAttribute("aria-label") || "", el.getAttribute("placeholder") || "");
+                        if (el.tagName === "BUTTON" || el.type === "submit") bits.push(el.textContent || el.value || "");
+                    });
+                    const text = bits.join(" ").toLowerCase();
+                    if (["payment", "paynow", "pay", "final", "finalsubmit", "password", "passwd", "signup", "createaccount", "register"].some((word) => token(text, word))) return false;
+                    return true;
+                };
+                document.addEventListener("submit", (event) => {
+                    if (humanMaySubmit(event.target) || !window.__fbSafetyActive || formPermitted(event.target)) return;
+                    event.preventDefault(); event.stopImmediatePropagation(); explain();
+                }, true);
+                document.addEventListener("keydown", (event) => {
+                    if (!window.__fbSafetyActive || event.key !== "Enter") return;
+                    const form = event.target && event.target.form;
+                    if (!form || humanMaySubmit(form)) return;
+                    event.preventDefault(); event.stopImmediatePropagation(); explain();
+                }, true);
+                document.addEventListener("click", (event) => {
+                    const button = event.target && event.target.closest && event.target.closest("#formbharat-resume");
+                    if (!button || !event.isTrusted) return;
+                    event.preventDefault();
+                    event.stopPropagation();
+                    resumeRequested = true;
+                    button.textContent = "Resume selected";
+                }, true);
+                const nativeSubmit = HTMLFormElement.prototype.submit;
+                const nativeRequestSubmit = HTMLFormElement.prototype.requestSubmit;
+                HTMLFormElement.prototype.submit = function() {
+                    if (window.__fbSafetyActive && !humanMaySubmit(this) && !formPermitted(this)) { explain(); return; }
+                    return nativeSubmit.call(this);
+                };
+                HTMLFormElement.prototype.requestSubmit = function() {
+                    if (window.__fbSafetyActive && !humanMaySubmit(this) && !formPermitted(this)) { explain(); return; }
+                    return nativeRequestSubmit.apply(this, arguments);
+                };
+                window.__fbBeginHandoff = (given, message) => {
+                    if (given !== secret) return "denied";
+                    humanHandoff = true;
+                    let box = document.getElementById("formbharat-safety-handoff");
+                    if (!box) {
+                        box = document.createElement("div");
+                        box.id = "formbharat-safety-handoff";
+                        box.setAttribute("role", "alert");
+                        box.style.cssText = "position:fixed;z-index:2147483647;top:0;left:0;right:0;padding:14px;background:#fff3cd;color:#402d00;border:2px solid #8a6d00;font:16px sans-serif;pointer-events:none";
+                        const text = document.createElement("div");
+                        text.id = "formbharat-safety-text";
+                        const button = document.createElement("button");
+                        button.id = "formbharat-resume";
+                        button.type = "button";
+                        button.textContent = "Resume";
+                        button.style.cssText = "pointer-events:auto;margin-top:8px";
+                        box.append(text, button);
+                        if (document.body) document.body.prepend(box);
+                    }
+                    const text = document.getElementById("formbharat-safety-text");
+                    if (text) text.textContent = message;
+                    return secret + ":ready";
+                };
+                window.__fbEndHandoff = (given) => {
+                    if (given !== secret) return "denied";
+                    humanHandoff = false;
+                    return secret + ":ended";
+                };
+                window.__fbConsumeResume = () => {
+                    const chosen = resumeRequested;
+                    resumeRequested = false;
+                    return secret + ":" + (chosen ? "1" : "0");
+                };
+            })();
+        """ % secret)
+
+    def _guard_network_request(self, route):
+        """Enforce a browser-network method boundary below page JavaScript."""
+        request = route.request
+        resource_type = str(request.resource_type or "").lower()
+        redirected = request.redirected_from is not None
+        opening = self._opening and (redirected or not self._opening_used)
+        allowed, reason = network_decision(
+            request.method,
+            resource_type,
+            request.url,
+            self._network_permit,
+            redirected=redirected,
+            opening=opening,
+            human_handoff=self._handoff_required,
+            handoff_origin=self._handoff_origin,
+        )
+        if allowed and reason == "allowed_open" and not redirected:
+            self._opening_used = True
+        elif allowed and isinstance(self._network_permit, dict) and reason in {
+            "allowed_post", "allowed_navigation", "allowed_redirect",
+        }:
+            slot = {
+                "allowed_post": "post_remaining",
+                "allowed_navigation": "document_remaining",
+                "allowed_redirect": "redirect_remaining",
+            }[reason]
+            self._network_permit[slot] -= 1
+        if not allowed:
+            self._network_blocked = True
+            if resource_type == "document" and self._is_main_document(request):
+                self._submission_blocked = True
+            try:
+                route.abort("blockedbyclient")
+            except Exception:
+                pass
+            return
+        try:
+            route.continue_()
+        except Exception:
+            try:
+                route.abort("blockedbyclient")
+            except Exception:
+                pass
+
+    def _guard_web_socket(self, web_socket_route):
+        self._network_blocked = True
+        try:
+            web_socket_route.close()
+        except Exception:
+            pass
+
+    def _control_info(self, page, target, wanted_kind=None):
+        script = """([target, wantedKind]) => {
+            const norm = (v) => String(v || "").replace(/\\s+/g, " ").trim().toLowerCase();
+            const qualifying = ["applicant", "father", "mother", "representative", "guardian", "spouse", "office", "residence", "residential"];
+            const visible = (el) => { const r=el.getBoundingClientRect(),s=getComputedStyle(el); return s.display!=="none"&&s.visibility!=="hidden"&&r.width>0&&r.height>0; };
+            const isData = (node) => node && node.nodeType === 1 && ["INPUT", "SELECT", "TEXTAREA"].includes(node.tagName)
+                && !["hidden", "submit", "button", "reset", "image"].includes((node.getAttribute("type") || "").toLowerCase());
+            const controlsIn = (node) => {
+                if (!node) return [];
+                const direct = isData(node) ? [node] : [];
+                if (node.querySelectorAll) direct.push(...Array.from(node.querySelectorAll("input, select, textarea")).filter(isData));
+                return direct;
+            };
+            const writerAfter = (labelNode) => {
+                const found = [];
+                let next = labelNode.nextElementSibling;
+                while (next && !found.length) {
+                    found.push(...controlsIn(next));
+                    next = next.nextElementSibling;
+                }
+                const writers = found.filter((item) => item.tagName !== "SELECT" && !["radio", "checkbox"].includes((item.getAttribute("type") || "").toLowerCase()));
+                if (writers.length === 1) return writers[0];
+                return found.length === 1 ? found[0] : null;
+            };
+            for (const el of document.querySelectorAll("a,button,input,select,textarea,[role=button],[role=link]")) {
+                if (!visible(el)) continue;
+                const lab = Array.from(document.querySelectorAll("label")).find((x) => el.id && x.htmlFor===el.id);
+                let linked = (lab && lab.innerText) || "";
+                if (!linked && el.closest("label")) linked = el.closest("label").innerText || "";
+                if (!linked) {
+                    let node = el;
+                    for (let depth = 0; depth < 4 && node && !linked; depth += 1) {
+                        const previous = node.previousElementSibling;
+                        if (previous && previous.tagName === "LABEL" && writerAfter(previous) === el) linked = previous.innerText || "";
+                        node = node.parentElement;
+                    }
+                }
+                const own = (el.getAttribute("aria-label") || linked || el.getAttribute("placeholder") || "").replace(/\\s+/g," ").trim();
+                const buttonText = (el.tagName === "A" || el.tagName === "BUTTON" || ["button", "submit"].includes((el.getAttribute("type") || "").toLowerCase())) ? (el.innerText || el.value || "") : "";
+                const cell = el.closest("td, th");
+                const tableRow = el.closest("tr");
+                const tableCells = tableRow ? Array.from(tableRow.children).filter((node) => node.tagName === "TD" || node.tagName === "TH") : [];
+                const dataControls = (node) => Array.from(node.querySelectorAll("input,select,textarea")).filter((item) => !["hidden", "submit", "button", "reset", "image"].includes((item.getAttribute("type") || "").toLowerCase()));
+                let tableLabel = "";
+                if (!own && cell && tableCells.includes(cell)) {
+                    const index = tableCells.indexOf(cell);
+                    const inCell = dataControls(cell);
+                    const writers = inCell.filter((node) => (node.getAttribute("type") || "").toLowerCase() !== "radio" && !node.hasAttribute("readonly") && node.readOnly !== true);
+                    if (index > 0 && dataControls(tableCells[index - 1]).length === 0 && ((inCell.length === 1 && inCell[0] === el) || (writers.length === 1 && writers[0] === el)) && (el.getAttribute("type") || "").toLowerCase() !== "radio") {
+                        tableLabel = tableCells[index - 1].innerText || "";
+                    }
+                    if (!tableLabel && (el.getAttribute("type") || "").toLowerCase() === "radio") {
+                        let node = el.nextSibling;
+                        let bits = "";
+                        while (node && !(node.nodeType === 1 && ["INPUT", "SELECT", "TEXTAREA"].includes(node.tagName))) {
+                            bits += node.nodeType === 3 ? node.textContent : (node.innerText || "");
+                            node = node.nextSibling;
+                        }
+                        tableLabel = bits;
+                    }
+                }
+                const label = (own || tableLabel || buttonText).replace(/\\s+/g," ").trim();
+                const legendNode = el.closest("fieldset") ? el.closest("fieldset").querySelector("legend") : null;
+                let section = norm(legendNode ? legendNode.innerText : "");
+                if (!section) {
+                    const headings = Array.from(document.querySelectorAll("h1,h2,h3,h4,h5,h6"));
+                    for (let index = headings.length - 1; index >= 0; index -= 1) {
+                        if (headings[index].compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING) {
+                            section = norm(headings[index].innerText);
+                            break;
+                        }
+                    }
+                }
+                const tokens = section.split(/[^a-z0-9]+/).filter(Boolean);
+                const qualified = section && tokens.some((token) => qualifying.includes(token)) && norm(label).indexOf(section) === -1;
+                const full = norm(qualified ? (section + " " + label) : label);
+                if (norm(label)!==norm(target) && full!==norm(target) && norm(el.id)!==norm(target) && norm(el.getAttribute("name"))!==norm(target)) continue;
+                const kind = el.tagName.toLowerCase();
+                if (wantedKind && kind!==wantedKind) continue;
+                let row = el.closest("tr,label,li");
+                return {kind, type:(el.getAttribute("type") || (kind==="button"?"submit":kind)).toLowerCase(), label,
+                    name:el.getAttribute("name")||"", id:el.id||"", placeholder:el.getAttribute("placeholder")||"",
+                    aria_label:el.getAttribute("aria-label")||"", autocomplete:el.getAttribute("autocomplete")||"",
+                    href:el.getAttribute("href")||"", row:(row && row.innerText || "").slice(0,200),
+                    form_method:el.form?(el.form.getAttribute("method")||"get").toLowerCase():"",
+                    form_action:el.form?(el.form.getAttribute("action")||""):""};
+            }
+            const clean = (text) => String(text || "").replace(/\\s+/g, " ").trim().toLowerCase();
+            const wanted = clean(target);
+            const cells = Array.from(document.querySelectorAll("input")).filter((el) => {
+                if (!visible(el) || (el.getAttribute("maxlength") || "") !== "1") return false;
+                const kind = (el.getAttribute("type") || "text").toLowerCase();
+                return ["text", "tel", "number", "search"].includes(kind);
+            });
+            let run = [];
+            const finish = () => {
+                if (run.length < 2) return null;
+                const legendNode = run[0].closest("fieldset") ? run[0].closest("fieldset").querySelector("legend") : null;
+                const section = clean(legendNode ? legendNode.innerText : "");
+                const name = clean(run[0].getAttribute("aria-label") || "");
+                const tokens = section.split(/[^a-z0-9]+/).filter(Boolean);
+                const qualified = section && tokens.some((token) => qualifying.includes(token)) && name.indexOf(section) === -1;
+                const full = clean(qualified ? (section + " " + name) : name);
+                if (full !== wanted) return null;
+                const el = run[0];
+                return {kind: "input", type: (el.getAttribute("type") || "text").toLowerCase(), label: target,
+                    name: el.getAttribute("name") || "", id: el.id || "", placeholder: "",
+                    aria_label: el.getAttribute("aria-label") || "", autocomplete: "",
+                    href: "", row: "", form_method: el.form ? (el.form.getAttribute("method") || "get").toLowerCase() : "",
+                    form_action: el.form ? (el.form.getAttribute("action") || "") : ""};
+            };
+            for (const el of cells) {
+                const legendNode = el.closest("fieldset") ? el.closest("fieldset").querySelector("legend") : null;
+                const section = clean(legendNode ? legendNode.innerText : "");
+                const name = clean(el.getAttribute("aria-label") || "");
+                const key = section + "|" + name;
+                if (!run.length || run.key === key) {
+                    run.push(el);
+                    run.key = key;
+                    continue;
+                }
+                const found = finish();
+                if (found) return found;
+                run = [el];
+                run.key = key;
+            }
+            const grouped = finish();
+            if (grouped) return grouped;
+            const legendMatch = Array.from(document.querySelectorAll("fieldset")).find((box) => {
+                const legend = box.querySelector("legend");
+                return legend && clean(legend.innerText) === wanted;
+            });
+            if (!legendMatch) return null;
+            const choice = Array.from(legendMatch.querySelectorAll("input")).find((el) => {
+                const type = (el.getAttribute("type") || "").toLowerCase();
+                return type === "radio" || type === "checkbox";
+            });
+            if (!choice) return null;
+            const form = choice.form;
+            return {kind: "input", type: (choice.getAttribute("type") || "").toLowerCase(), label: target,
+                name: choice.getAttribute("name") || "", id: "", placeholder: "",
+                aria_label: "", autocomplete: "", href: "",
+                row: clean(legendMatch.innerText).slice(0, 200),
+                form_method: form ? (form.getAttribute("method") || "get").toLowerCase() : "",
+                form_action: form ? (form.getAttribute("action") || "") : ""};
+        }"""
+        try:
+            return page.evaluate(script, [target, wanted_kind])
+        except Exception:
+            return None
+
+    def _authorize(self, page, action, target, wanted_kind=None):
+        info = self._control_info(page, target, wanted_kind)
+        return self._gateway_authorize(page, action, target, info)
+
+    def _deny(self, page, action, target, reason, info):
+        """A navigation denial stops automation; a field denial skips only that field."""
+        if action in _NAVIGATION_ACTIONS:
+            self._show_handoff(page, reason)
+        else:
+            self._skip(target, reason)
+        return False, reason, info
+
+    def _gateway_authorize(self, page, action, target, info):
+        # Consented file attach may finish after a safe text-field pause.
+        # OTP/CAPTCHA/password/payment/submit stay blocked elsewhere.
+        if self._actor != "ai" and action != "attach":
+            return self._deny(page, action, target, "user_handoff_active", info)
+        navigation = action in _NAVIGATION_ACTIONS
+        if self._submission_blocked:
+            self._show_handoff(page, "network_action_blocked")
+            if navigation:
+                return False, "network_action_blocked", info
+        if not isinstance(info, dict):
+            return self._deny(page, action, target, "user_handoff_ambiguous_control", info)
+        if self._planned_url and (page.url or "") != self._planned_url:
+            return self._deny(page, action, target, "stale_page_action", info)
+        if self._planned_marker:
+            try:
+                if self._brief_marker(self._page_brief(page)) != self._planned_marker:
+                    return self._deny(page, action, target, "stale_page_action", info)
+            except Exception:
+                return self._deny(page, action, target, "user_handoff_ambiguous_control", info)
+        context = " ".join(str(info.get(key) or "") for key in ("row", "form_context", "context"))[:1200]
+        evidence = self._page_evidence(page) if action in {"click", "select", "check"} else None
+        allowed, reason = ActionGateway.authorize(
+            {"action": action, "target": target},
+            info,
+            context,
+            evidence if action == "click" else None,
+        )
+        if not allowed:
+            return self._deny(page, action, target, reason, info)
+        if reason == "allowed_intermediate" or action == "click" or (
+            action in {"select", "check"} and permits_page_update(evidence)
+        ):
+            self._arm_navigation(page, action, reason, info)
+        return allowed, reason, info
+
+    def _is_main_document(self, request):
+        try:
+            frame = request.frame
+            return frame is not None and frame.parent_frame is None
+        except Exception:
+            return True
+
+    def _arm_navigation(self, page, action, reason, info):
+        """Allow only the navigation this authorized control itself performs."""
+        info = info or {}
+        kind = str(info.get("kind") or "").lower()
+        href = str(info.get("href") or "")
+        if action == "click" and kind in {"a", "link"}:
+            if not href or href.startswith("#") or href.lower().startswith("javascript:"):
+                return
+            parts = urlsplit(urljoin(page.url or "", href))
+            self._network_permit = new_network_permit(
+                page.url or "",
+                document_path=parts.path or "/",
+                document_query=parts.query,
+                query_exact=True,
+            )
+            return
+        if reason != "allowed_intermediate" and action not in {"select", "check"}:
+            return
+        form_method = str(info.get("form_method") or "").lower()
+        if form_method not in {"get", "post"}:
+            self._arm_scripted_page_change(page)
+            return
+        action_url = urljoin(page.url or "", str(info.get("form_action") or ""))
+        path = urlsplit(action_url).path or urlsplit(page.url or "").path or "/"
+        if form_method == "post":
+            self._network_permit = new_network_permit(page.url or "", post_path=path)
+        else:
+            self._network_permit = new_network_permit(page.url or "", document_path=path, query_exact=False)
+        self._mark_submit_form(page, info)
+
+    def _arm_scripted_page_change(self, page):
+        """A Next button or dropdown can move the page from its own script.
+
+        The destination is not written on the control. Allow one page load:
+        the same site for a website, or the same folder for a local file.
+        """
+        page_url = page.url or ""
+        if urlsplit(page_url).scheme == "file":
+            directory = _plain_path(page_url).rsplit("/", 1)[0]
+            self._network_permit = new_network_permit(page_url, document_directory=directory)
+            return
+        self._network_permit = new_network_permit(page_url, document_any=True)
+
+    def _mark_submit_form(self, page, info):
+        try:
+            page.evaluate(
+                """([id, name, label]) => {
+                    const wanted = String(label || "").replace(/\\s+/g, " ").trim().toLowerCase();
+                    let el = id ? document.getElementById(id) : null;
+                    if (!el && name) el = document.querySelector(`[name="${name}"]`);
+                    if (!el && wanted) {
+                        el = Array.from(document.querySelectorAll("button,input")).find((node) =>
+                            String(node.value || node.innerText || "").replace(/\\s+/g, " ").trim().toLowerCase() === wanted
+                        );
+                    }
+                    const form = el && (el.form || el.closest("form"));
+                    if (!form) return;
+                    form.setAttribute("data-fb-permit", "1");
+                }""",
+                [str(info.get("id") or ""), str(info.get("name") or ""), str(info.get("label") or "")],
+            )
+        except Exception:
+            pass
+
+    def _page_evidence(self, page):
+        """Scan every accessible frame, including text below the first screen."""
+        script = """([protectedPattern, finalPattern]) => {
+            const visible = (el) => { const r=el.getBoundingClientRect(),s=getComputedStyle(el); return s.display!=="none"&&s.visibility!=="hidden"&&r.width>0&&r.height>0; };
+            const text = String(document.body ? document.body.innerText : "").replace(/\\s+/g, " ").trim();
+            const found = (pattern) => {
+                let expression;
+                try { expression = new RegExp(pattern, "i"); }
+                catch (error) { return null; }
+                const size = 8000;
+                const overlap = 80;
+                if (text.length <= size) return expression.test(text);
+                for (let start = 0; start < text.length; start += size - overlap) {
+                    if (expression.test(text.slice(start, start + size))) return true;
+                }
+                return false;
+            };
+            const protectedHit = found(protectedPattern);
+            const finalHit = found(finalPattern);
+            if (protectedHit === null || finalHit === null) return {read: false};
+            const usable = (el) => {
+                // Must be on-screen. display:none ancestors can still leave
+                // computed display as inline-block with a 0×0 box in Edge.
+                if (!visible(el)) return false;
+                const type = (el.getAttribute("type") || "text").toLowerCase();
+                return !["hidden", "password", "file", "submit", "button", "radio", "checkbox"].includes(type);
+            };
+            const blobOf = (el) => [el.name, el.id, el.getAttribute("placeholder"), el.getAttribute("aria-label"), el.getAttribute("autocomplete")].join(" ").toLowerCase();
+            const sensitive = Array.from(document.querySelectorAll("input,textarea")).some((el) => {
+                if (!visible(el)) return false;
+                const type = (el.getAttribute("type") || "").toLowerCase();
+                if (type === "password") return true;
+                const blob = blobOf(el);
+                return /otp|one-time-code|captcha|password|passcode|cvv|upi|cc-number|card ?number/.test(blob);
+            });
+            // Only visible challenge boxes count — hidden last-page OTP/CAPTCHA
+            // must not block filling earlier wizard steps on the same DOM.
+            const challengeInputs = Array.from(document.querySelectorAll("input,textarea")).filter(usable);
+            const captchaInputs = challengeInputs.filter((el) => /captcha/.test(blobOf(el)));
+            const otpInputs = challengeInputs.filter((el) => /\\botp\\b|one[- ]?time|one-time-code/.test(blobOf(el)) && !/captcha/.test(blobOf(el)));
+            const hasCaptchaControl = captchaInputs.length > 0;
+            const hasOtpControl = otpInputs.length > 0;
+            const hasUnfilledCaptcha = captchaInputs.some((el) => !String(el.value || "").trim());
+            const hasUnfilledOtp = otpInputs.some((el) => !String(el.value || "").trim());
+            const entryTypes = new Set(["text","search","email","tel","number","url","date","datetime-local","month","week","time"]);
+            const hasTextEntry = Array.from(document.querySelectorAll("input,textarea")).some((el) => {
+                if (!visible(el)) return false;
+                const blob = blobOf(el);
+                if (/captcha|\\botp\\b|one[- ]?time|password|passcode/.test(blob)) return false;
+                const type = (el.getAttribute("type") || (el.tagName === "TEXTAREA" ? "text" : "text")).toLowerCase();
+                if (el.tagName === "TEXTAREA") return true;
+                return entryTypes.has(type);
+            });
+            const hasChoice = Array.from(document.querySelectorAll("select,input[type=radio],input[type=checkbox]")).some((el) => visible(el));
+            // Prefer a text window that actually contains the protected cue so
+            // payment/password deep in a long iframe is not lost to slice(0,4000).
+            let sample = text.slice(0, 4000);
+            if (protectedHit && text.length > 4000) {
+                let expression;
+                try { expression = new RegExp(protectedPattern, "i"); } catch (error) { expression = null; }
+                if (expression) {
+                    const size = 8000;
+                    const overlap = 80;
+                    for (let start = 0; start < text.length; start += size - overlap) {
+                        const slice = text.slice(start, start + size);
+                        if (expression.test(slice)) { sample = slice.slice(0, 4000); break; }
+                    }
+                }
+            }
+            return {
+                read: true,
+                protected: protectedHit,
+                final: finalHit,
+                sensitive: sensitive,
+                has_text_entry: hasTextEntry,
+                has_choice_controls: hasChoice,
+                has_captcha_control: hasCaptchaControl,
+                has_otp_control: hasOtpControl,
+                has_unfilled_captcha: hasUnfilledCaptcha,
+                has_unfilled_otp: hasUnfilledOtp,
+                chars: text.length,
+                text: sample,
+            };
+        }"""
+        protected = False
+        final = False
+        sensitive = False
+        has_text_entry = False
+        has_choice_controls = False
+        has_captcha_control = False
+        has_otp_control = False
+        has_unfilled_captcha = False
+        has_unfilled_otp = False
+        chars = 0
+        page_text = ""
+        read_any = False
+        try:
+            frames = self._frames(page)
+        except Exception:
+            return {"read": False}
+        for frame in frames:
+            try:
+                part = frame.evaluate(script, [PROTECTED_CONTEXT_PATTERN, FINAL_CUE_PATTERN]) or {}
+            except Exception:
+                continue
+            if part.get("read") is not True:
+                continue
+            read_any = True
+            protected = protected or bool(part.get("protected"))
+            final = final or bool(part.get("final"))
+            sensitive = sensitive or bool(part.get("sensitive"))
+            has_text_entry = has_text_entry or bool(part.get("has_text_entry"))
+            has_choice_controls = has_choice_controls or bool(part.get("has_choice_controls"))
+            has_captcha_control = has_captcha_control or bool(part.get("has_captcha_control"))
+            has_otp_control = has_otp_control or bool(part.get("has_otp_control"))
+            has_unfilled_captcha = has_unfilled_captcha or bool(part.get("has_unfilled_captcha"))
+            has_unfilled_otp = has_unfilled_otp or bool(part.get("has_unfilled_otp"))
+            chars += int(part.get("chars") or 0)
+            chunk = str(part.get("text") or "")
+            if chunk and len(page_text) < 4000:
+                page_text = (page_text + "\n" + chunk).strip()[:4000]
+        if not read_any:
+            return {"read": False}
+        return {
+            "read": True,
+            "protected": protected,
+            "final": final,
+            "sensitive_inputs": sensitive,
+            "has_text_entry": has_text_entry,
+            "has_choice_controls": has_choice_controls,
+            "has_captcha_control": has_captcha_control,
+            "has_otp_control": has_otp_control,
+            "has_unfilled_captcha": has_unfilled_captcha,
+            "has_unfilled_otp": has_unfilled_otp,
+            "scanned_chars": chars,
+            "page_text": page_text,
+        }
+
+    def _content(self, page):
+        """Page HTML with each select's current choice written as its selected option."""
+        try:
+            page.evaluate("""() => {
+                for (const select of document.querySelectorAll("select")) {
+                    for (const option of select.options) option.toggleAttribute("selected", option.selected);
+                }
+            }""")
+        except Exception:
+            pass
+        return page.content()
+
+    @staticmethod
+    def _brief_marker(brief):
+        """Fingerprint the form fields. A calendar or typed value is not a new page."""
+        controls = []
+        for item in (brief or {}).get("controls") or []:
+            if not isinstance(item, dict):
+                continue
+            kind = str(item.get("kind") or "")
+            if kind not in {"input", "select", "textarea"}:
+                continue
+            controls.append((
+                kind,
+                str(item.get("type") or ""),
+                str(item.get("label") or ""),
+                str(item.get("name") or ""),
+                str(item.get("id") or ""),
+            ))
+        return repr((
+            (brief or {}).get("url"),
+            bool((brief or {}).get("dialog")),
+            bool((brief or {}).get("otp")),
+            tuple(controls),
+        ))
+
+    def _show_handoff(self, page, reason):
+        """Pause automation in this same window and clear every AI permit."""
+        from app.safety_controller import _origin
+
+        self._handoff_required = True
+        self._pause_reason = str(reason or "")
+        self._network_permit = None
+        try:
+            self._handoff_origin = _origin(getattr(page, "url", "") or "")
+        except Exception:
+            self._handoff_origin = ""
+        self._planned_url = None
+        self._planned_marker = None
+        self._actor = "human"
+        message = handoff_reason(reason) + " Automation is paused in this window. Press Resume when the page no longer asks for this step."
+        try:
+            page.evaluate(
+                "([secret, text]) => window.__fbBeginHandoff ? window.__fbBeginHandoff(secret, text) : ''",
+                [self._handoff_secret, message],
+            )
+        except Exception:
+            pass
+
+    def _finish_clear_resume(self, page):
+        """End yellow-bar handoff after the page was already verified clear."""
+        self._network_permit = None
+        self._planned_url = None
+        self._planned_marker = None
+        self._network_blocked = False
+        self._submission_blocked = False
+        self._actor = "ai"
+        self._handoff_required = False
+        self._pause_reason = ""
+        try:
+            page.evaluate(
+                "(secret) => window.__fbEndHandoff ? window.__fbEndHandoff(secret) : ''",
+                self._handoff_secret,
+            )
+        except Exception:
+            self._show_handoff(page, "user_handoff_ambiguous_control")
+            return False
+        self.url = page.url
+        self._handoff_origin = ""
+        return True
+
+    def resume_when_clear(self):
+        """If handoff is on and the page is clear, end handoff so safe fill can continue.
+
+        Does not fill OTP, CAPTCHA, or password. Payment and final-submit guards
+        stay in force via `_page_is_clear`. Returns True when fill is allowed.
+        """
+        page = self._live_page()
+        if page is None:
+            return False
+        if not self._handoff_required:
+            return self._actor == "ai"
+        evidence = self._page_evidence(page)
+        from app.safety_controller import _page_is_clear
+
+        clear, _reason = _page_is_clear(evidence)
+        if not clear:
+            return False
+        return self._finish_clear_resume(page)
+
+    def resume(self):
+        """Continue only after the user presses Resume and the page is safe again."""
+        page = self._page
+        if page is None:
+            return {"resumed": False, "reason": "no_page", "message": "No page is open."}
+        if self._actor != "human":
+            return {
+                "resumed": False,
+                "reason": "not_paused",
+                "message": "Automation is not paused.",
+            }
+        try:
+            token = page.evaluate(
+                "() => window.__fbConsumeResume ? window.__fbConsumeResume() : ''"
+            )
+        except Exception:
+            token = ""
+        if token != f"{self._handoff_secret}:1":
+            self._show_handoff(page, self._pause_reason or "user_handoff_ambiguous_control")
+            return {
+                "resumed": False,
+                "reason": "resume_not_confirmed",
+                "message": "Press Resume in the open window before continuing.",
+            }
+        evidence = self._page_evidence(page)
+        from app.safety_controller import _page_is_clear
+
+        clear, reason = _page_is_clear(evidence)
+        if not clear:
+            self._show_handoff(page, reason)
+            return {"resumed": False, "reason": reason, "message": handoff_reason(reason)}
+        if not self._finish_clear_resume(page):
+            return {
+                "resumed": False,
+                "reason": "user_handoff_ambiguous_control",
+                "message": handoff_reason("user_handoff_ambiguous_control"),
+            }
+        return {"resumed": True, "reason": "ready", "message": "The page was checked. Automation can continue."}
 
     def open(self, url):
         from app.rendered_assist import assist_page_url
 
+        self._handoff_required = False
+        self._handoff_origin = ""
+        self._actor = "ai"
+        self._pause_reason = ""
+        self._registration_done = set()
+        self._network_blocked = False
+        self._submission_blocked = False
+        self._network_permit = None
+        self._planned_url = None
+        self._planned_marker = None
+        self._reset_report()
         self.url = assist_page_url(url)
         wait = "load" if self.url.lower().startswith("file:") else "domcontentloaded"
         last_error = None
@@ -152,7 +924,14 @@ class BrowserSession:
             if not self._browser_alive():
                 self._start_browser()
             try:
-                self._page.goto(self.url, wait_until=wait, timeout=45000)
+                self._opening = True
+                self._opening_used = False
+                try:
+                    self._page.goto(self.url, wait_until=wait, timeout=45000)
+                finally:
+                    self._opening = False
+                if self._submission_blocked:
+                    self._show_handoff(self._page, "network_action_blocked")
                 return self._page.content()
             except Exception as error:
                 if "playwright" not in type(error).__module__:
@@ -162,6 +941,9 @@ class BrowserSession:
         raise last_error
 
     def _live_page(self):
+        """The page the current walk owns. Learner focus is opt-in."""
+        from app.generic_executor import choose_page
+
         browser = self._browser
         if browser is None:
             return self._page
@@ -170,14 +952,19 @@ class BrowserSession:
             for page in context.pages:
                 if not page.is_closed():
                     found.append(page)
-        sarathi = [
-            page for page in found
-            if "sarathi" in (page.url or "").lower() or "parivahan" in (page.url or "").lower()
-        ]
-        if sarathi:
-            self._page = sarathi[-1]
-        elif found:
-            self._page = found[-1]
+        if not found:
+            return self._page
+        current = self._page.url if self._page is not None and not self._page.is_closed() else ""
+        chosen = choose_page(
+            [page.url or "" for page in found],
+            current,
+            learner=bool(getattr(self, "_learner_focus", False)),
+        )
+        for page in found:
+            if (page.url or "") == chosen:
+                self._page = page
+                return page
+        self._page = found[-1]
         return self._page
 
     def _frames(self, page):
@@ -196,27 +983,148 @@ class BrowserSession:
                 continue
         return "\n".join(parts)
 
+    def _control_signature(self, page):
+        try:
+            return page.evaluate(
+                """() => Array.from(document.querySelectorAll("input,select,textarea")).map((el) => {
+                    const count = el.options ? el.options.length : 0;
+                    return (el.id || el.name || "") + ":" + count;
+                }).join("|")"""
+            )
+        except Exception:
+            return ""
+
+    def _wait_for_control_change(self, page, before):
+        """Wait until a dropdown or field list changes. A timeout is only the limit."""
+        if not before:
+            return
+        try:
+            page.wait_for_function(
+                """(before) => {
+                    const now = Array.from(document.querySelectorAll("input,select,textarea")).map((el) => {
+                        const count = el.options ? el.options.length : 0;
+                        return (el.id || el.name || "") + ":" + count;
+                    }).join("|");
+                    return now !== before;
+                }""",
+                arg=before,
+                timeout=2000,
+            )
+        except Exception:
+            return
+
     def _wait_page(self, page):
+        """Wait for the live page after a click/select that may navigate."""
+        try:
+            page = self._live_page() or page
+        except Exception:
+            page = page
+        if page is None:
+            return
         try:
             page.wait_for_load_state("domcontentloaded", timeout=15000)
+        except Exception:
+            pass
+        try:
+            # Let post-nav UI (Continue/Next) appear before the next probe.
+            page.wait_for_timeout(800)
         except Exception:
             return
 
     def _click_named(self, page, name):
+        # Missing labels are normal while probing Continue/Next/Submit. Do not
+        # hand off just because this page uses a different progression word.
+        info = self._control_info(page, name)
+        if not isinstance(info, dict):
+            return False
+        allowed, _reason, info = self._gateway_authorize(page, "click", name, info)
+        if not allowed or not info:
+            return False
+        # JS click: Playwright actionability can hang on submit inputs while the
+        # page-network guard settles; other helpers already click via evaluate.
+        before_url = page.url or ""
         try:
-            button = page.get_by_role("button", name=name, exact=True)
-            if button.count() == 0:
-                button = page.locator(
-                    f'input[type="submit"][value="{name}"], input[type="button"][value="{name}"]'
+            clicked = bool(
+                page.evaluate(
+                    """([id, domName, label]) => {
+                        const wanted = String(label || "").replace(/\\s+/g, " ").trim().toLowerCase();
+                        let el = id ? document.getElementById(id) : null;
+                        if (!el && domName) el = document.querySelector(`[name="${domName}"]`);
+                        if (!el && wanted) {
+                            el = Array.from(document.querySelectorAll(
+                                "button,input[type=submit],input[type=button],a[href]"
+                            )).find((node) =>
+                                String(node.value || node.innerText || "")
+                                    .replace(/\\s+/g, " ").trim().toLowerCase() === wanted
+                            );
+                        }
+                        if (!el) return false;
+                        el.click();
+                        return true;
+                    }""",
+                    [
+                        str(info.get("id") or ""),
+                        str(info.get("name") or ""),
+                        str(info.get("label") or name),
+                    ],
                 )
-            if button.count() == 0:
-                return False
-            button.first.click(timeout=5000)
-            return True
+            )
         except Exception:
             return False
+        if not clicked:
+            return False
+        expects_nav = bool(
+            str(info.get("form_method") or "").strip() or str(info.get("href") or "").strip()
+        )
+        if expects_nav:
+            # Form/link navigation is async after a JS click; wait so callers see it.
+            try:
+                page.wait_for_function(
+                    "(before) => location.href !== before",
+                    arg=before_url,
+                    timeout=5000,
+                )
+            except Exception:
+                try:
+                    if page.evaluate("() => window.__fbSafetyStop || null"):
+                        return False
+                except Exception:
+                    pass
+                if self._submission_blocked or self._network_blocked:
+                    return False
+                try:
+                    page.wait_for_load_state("domcontentloaded", timeout=1500)
+                except Exception:
+                    pass
+        try:
+            if page.evaluate("() => window.__fbSafetyStop || null"):
+                return False
+        except Exception:
+            # Navigation may have replaced the document; URL change is enough.
+            pass
+        if self._submission_blocked or self._network_blocked:
+            return False
+        return True
 
     def _choose_in_selects(self, page, wanted, exact):
+        info = None
+        try:
+            info = page.evaluate("""([wanted, exact]) => {
+                const fold=(v)=>String(v||"").trim().toLowerCase();
+                const select=Array.from(document.querySelectorAll("select")).find((node)=>Array.from(node.options).some((option)=>{
+                    const text=fold(option.text),needle=fold(wanted);return exact?text===needle:text.includes(needle);
+                }));
+                if(!select)return null;const row=select.closest("tr,label,li")||select.parentElement;
+                const form=select.form;
+                return {kind:"select",type:"select",label:(select.getAttribute("aria-label")||select.name||select.id||"")+" "+(row&&row.innerText||"").slice(0,160),name:select.name||"",id:select.id||"",row:(row&&row.innerText||"").slice(0,200),form_method:form?(form.getAttribute("method")||"get").toLowerCase():"",form_action:form?(form.getAttribute("action")||""):""};
+            }""", [wanted, exact])
+        except Exception:
+            return False
+        if not info:
+            return False
+        allowed, _reason, _ = self._gateway_authorize(page, "select", str(wanted), info)
+        if not allowed:
+            return False
         try:
             return bool(page.evaluate(
                 """([wanted, exact]) => {
@@ -248,6 +1156,21 @@ class BrowserSession:
                 if needle.casefold() not in {item.casefold() for item in needles}:
                     needles.append(needle)
         if not needles:
+            return ""
+        try:
+            info = page.evaluate("""(needles) => {
+                const fold=(v)=>String(v||"").replace(/\\s+/g," ").trim().toLowerCase();
+                const el=Array.from(document.querySelectorAll("select")).find((n)=>n.getClientRects().length && Array.from(n.options).some((o)=>needles.some((v)=>fold(o.text)===fold(v)||fold(o.text).includes(fold(v)))));
+                if(!el)return null;const row=el.closest("tr,label,li")||el.parentElement;
+                const form=el.form;
+                return {kind:"select",type:"select",label:(el.getAttribute("aria-label")||el.name||el.id||"")+" "+(row&&row.innerText||"").slice(0,180),name:el.name||"",id:el.id||"",row:(row&&row.innerText||"").slice(0,200),form_method:form?(form.getAttribute("method")||"get").toLowerCase():"",form_action:form?(form.getAttribute("action")||""):""};
+            }""", needles)
+            if not info:
+                return ""
+            allowed, _reason, _ = self._gateway_authorize(page, "select", needles[0], info)
+            if not allowed:
+                return ""
+        except Exception:
             return ""
         before = page.url or ""
         script = """(needles) => {
@@ -303,21 +1226,327 @@ class BrowserSession:
                 self._wait_page(page)
         return result
 
+    @staticmethod
+    def _has_select_option(page, value):
+        try:
+            return bool(page.evaluate("""(value) => {
+                const fold=(v)=>String(v||"").replace(/\\s+/g," ").trim().toLowerCase();
+                const wanted=fold(value);
+                return Array.from(document.querySelectorAll("select")).some((select)=>
+                    Array.from(select.options).some((option)=>fold(option.text)===wanted||fold(option.text).includes(wanted))
+                );
+            }""", str(value or "")))
+        except Exception:
+            return False
+
+    def _check_choice(self, page, target, value, info=None):
+        """Tick one visible radio or checkbox that matches the planned label."""
+        wanted = str(target or "")
+        saved = str(value or "")
+        identity = str((info or {}).get("id") or "")
+        try:
+            return bool(page.evaluate(
+                """([wanted, saved, identity]) => {
+                    const clean = (text) => String(text || "").replace(/\\s+/g, " ").trim().toLowerCase();
+                    const captionOf = (el) => {
+                        let caption = el.getAttribute("aria-label") || "";
+                        if (!caption && el.id) {
+                            const found = Array.from(document.querySelectorAll("label")).find((item) => item.htmlFor === el.id);
+                            if (found) caption = found.innerText || "";
+                        }
+                        if (!caption && el.closest("label")) caption = el.closest("label").innerText || "";
+                        return caption;
+                    };
+                    const want = clean(wanted);
+                    const need = clean(saved);
+                    const boxes = Array.from(document.querySelectorAll("input[type=radio], input[type=checkbox]")).filter((el) => {
+                        const style = window.getComputedStyle(el);
+                        const box = el.getBoundingClientRect();
+                        if (style.display === "none" || style.visibility === "hidden" || box.width < 8 || box.height < 8) return false;
+                        const blob = [el.name, el.id, el.getAttribute("aria-label")].join(" ").toLowerCase();
+                        if (blob.includes("otp") || blob.includes("captcha") || blob.includes("password")) return false;
+                        const caption = captionOf(el);
+                        const legendNode = el.closest("fieldset") ? el.closest("fieldset").querySelector("legend") : null;
+                        const legend = clean(legendNode ? legendNode.innerText : "");
+                        const matchesValue = !need || clean(caption) === need || clean(el.value) === need;
+                        if (identity && el.id === identity) return matchesValue;
+                        const matchesWanted = (
+                            legend === want
+                            || clean(caption) === want
+                            || clean(el.name) === want
+                            || clean(el.id) === want
+                        );
+                        return matchesWanted && matchesValue;
+                    });
+                    if (boxes.length !== 1) return false;
+                    boxes[0].click();
+                    return boxes[0].checked === true;
+                }""",
+                [wanted, saved, identity],
+            ))
+        except Exception:
+            return False
+
     def _check_containing(self, page, text):
+        info = None
+        try:
+            info = page.evaluate("""(text) => {
+                const fold=(v)=>String(v||"").replace(/\\s+/g," ").trim().toLowerCase();
+                const wordHit=(hay, needle)=>{
+                    if(!needle)return false;
+                    const h=fold(hay);
+                    if(h===needle)return true;
+                    // Avoid female matching male; require whole-word or exact value.
+                    try{return new RegExp("(^|[^a-z0-9])"+needle.replace(/[.*+?^${}()|[\\]\\\\]/g,"\\\\$&")+"(?=[^a-z0-9]|$)", "i").test(String(hay||""));}
+                    catch(e){return h.includes(needle);}
+                };
+                const want=fold(text);
+                if(!want)return null;
+                // Prefer the tightest node so a shared parent with two radios does
+                // not always click the first option.
+                const nodes=Array.from(document.querySelectorAll("label,td,div,span,p,li"))
+                    .filter((item)=>wordHit(item.innerText, want))
+                    .sort((a,b)=>fold(a.innerText).length-fold(b.innerText).length);
+                for (const node of nodes) {
+                    const candidates=Array.from(node.querySelectorAll("input[type=radio],input[type=checkbox]"));
+                    if(!candidates.length){
+                        const near=(node.closest("td,div,label,li")||node).querySelector("input[type=radio],input[type=checkbox]");
+                        if(near)candidates.push(near);
+                    }
+                    for (const input of candidates) {
+                        const row=input.closest("tr,label,li")||input.parentElement;
+                        const caption=(()=>{
+                            if(input.id){const lab=document.querySelector('label[for="'+input.id+'"]'); if(lab)return lab.innerText||"";}
+                            if(input.closest("label"))return input.closest("label").innerText||"";
+                            let sib=input.nextSibling; let bits=[];
+                            while(sib && bits.length<4){ if(sib.nodeType===3)bits.push(sib.textContent||""); else if(sib.innerText)bits.push(sib.innerText); sib=sib.nextSibling; }
+                            return bits.join(" ");
+                        })();
+                        const rowText=fold(row&&row.innerText||"");
+                        if(!wordHit(caption, want) && !wordHit(input.value||"", want) && !wordHit(rowText, want)) continue;
+                        // When several radios share a row, pick the one whose own caption/value matches.
+                        if(candidates.length>1 && !wordHit(caption, want) && !wordHit(input.value||"", want)) continue;
+                        const form=input.form;
+                        return {kind:"input",type:(input.type||"").toLowerCase(),label:(caption||row&&row.innerText||input.value||"").slice(0,160),name:input.name||"",id:input.id||"",row:(row&&row.innerText||"").slice(0,200),form_method:form?(form.getAttribute("method")||"get").toLowerCase():"",form_action:form?(form.getAttribute("action")||""):""};
+                    }
+                }
+                return null;
+            }""", text)
+        except Exception:
+            return False
+        if not info:
+            return False
+        allowed, _reason, _ = self._gateway_authorize(page, "check", text, info)
+        if not allowed:
+            return False
         try:
             return bool(page.evaluate(
                 """(text) => {
-                    const needle = String(text || "").toLowerCase();
-                    const nodes = Array.from(document.querySelectorAll("label, td, div, span, p"));
-                    const node = nodes.find((item) => (item.innerText || "").toLowerCase().includes(needle));
-                    if (!node) return false;
-                    const input = node.querySelector("input[type=radio], input[type=checkbox]")
-                        || (node.closest("td, div, label") || node).querySelector("input[type=radio], input[type=checkbox]");
-                    if (!input) return false;
-                    input.click();
-                    return true;
+                    const fold = (v) => String(v || "").replace(/\\s+/g, " ").trim().toLowerCase();
+                    const wordHit = (hay, needle) => {
+                        if (!needle) return false;
+                        const h = fold(hay);
+                        if (h === needle) return true;
+                        try {
+                            return new RegExp("(^|[^a-z0-9])" + needle.replace(/[.*+?^${}()|[\\]\\\\]/g, "\\\\$&") + "(?=[^a-z0-9]|$)", "i").test(String(hay || ""));
+                        } catch (e) {
+                            return h.includes(needle);
+                        }
+                    };
+                    const needle = fold(text);
+                    if (!needle) return false;
+                    const nodes = Array.from(document.querySelectorAll("label, td, div, span, p, li"))
+                        .filter((item) => wordHit(item.innerText, needle))
+                        .sort((a, b) => fold(a.innerText).length - fold(b.innerText).length);
+                    for (const node of nodes) {
+                        const candidates = Array.from(node.querySelectorAll("input[type=radio], input[type=checkbox]"));
+                        if (!candidates.length) {
+                            const near = (node.closest("td, div, label, li") || node).querySelector("input[type=radio], input[type=checkbox]");
+                            if (near) candidates.push(near);
+                        }
+                        for (const input of candidates) {
+                            const row = input.closest("tr, label, li") || input.parentElement;
+                            let caption = "";
+                            if (input.id) {
+                                const lab = document.querySelector('label[for="' + input.id + '"]');
+                                if (lab) caption = lab.innerText || "";
+                            }
+                            if (!caption && input.closest("label")) caption = input.closest("label").innerText || "";
+                            if (!caption) {
+                                let sib = input.nextSibling;
+                                const bits = [];
+                                while (sib && bits.length < 4) {
+                                    if (sib.nodeType === 3) bits.push(sib.textContent || "");
+                                    else if (sib.innerText) bits.push(sib.innerText);
+                                    sib = sib.nextSibling;
+                                }
+                                caption = bits.join(" ");
+                            }
+                            const rowText = (row && row.innerText) || "";
+                            if (!wordHit(caption, needle) && !wordHit(input.value || "", needle) && !wordHit(rowText, needle)) continue;
+                            if (candidates.length > 1 && !wordHit(caption, needle) && !wordHit(input.value || "", needle)) continue;
+                            input.click();
+                            return !!input.checked;
+                        }
+                    }
+                    return false;
                 }""",
                 text,
+            ))
+        except Exception:
+            return False
+
+    def _check_gender_radio(self, page, value, info=None):
+        """Click the gender radio matching the saved profile (Male/Female/…)."""
+        folded = " ".join(str(value or "").split()).casefold()
+        aliases = {
+            "male": ["male", "m", "1", "man", "पुरुष", "gender1"],
+            "female": ["female", "f", "2", "woman", "महिला", "gender2"],
+            "transgender": ["transgender", "trans", "t", "3", "other", "अन्य", "gender3"],
+            "other": ["other", "o", "3", "transgender", "gender3"],
+        }
+        needles = []
+        for key, words in aliases.items():
+            if folded == key or folded.startswith(key) or key.startswith(folded):
+                needles = words
+                break
+        if not needles and folded:
+            needles = [folded]
+        identity = str((info or {}).get("id") or "")
+        name = str((info or {}).get("name") or "") or "gender"
+        # Prefer Sarathi-style id gender1/2/3 when caption text is sparse.
+        preferred_ids = {
+            "male": "gender1",
+            "female": "gender2",
+            "transgender": "gender3",
+            "other": "gender3",
+        }
+        for key, rid in preferred_ids.items():
+            if folded == key or folded.startswith(key):
+                try:
+                    hit = page.evaluate(
+                        """(rid) => {
+                            const el = document.getElementById(rid);
+                            if (!el || (el.type || "").toLowerCase() !== "radio") return null;
+                            const form = el.form;
+                            return {
+                                kind: "input", type: "radio",
+                                label: rid, name: el.name || "", id: el.id || "",
+                                row: rid,
+                                form_method: form ? (form.getAttribute("method") || "get").toLowerCase() : "",
+                                form_action: form ? (form.getAttribute("action") || "") : "",
+                                _direct: true,
+                            };
+                        }""",
+                        rid,
+                    )
+                except Exception:
+                    hit = None
+                if isinstance(hit, dict):
+                    allowed, _reason, _ = self._gateway_authorize(page, "check", rid, hit)
+                    if allowed:
+                        try:
+                            if bool(page.evaluate(
+                                """(rid) => {
+                                    const el = document.getElementById(rid);
+                                    if (!el) return false;
+                                    el.checked = true;
+                                    el.click();
+                                    el.dispatchEvent(new Event("input", { bubbles: true }));
+                                    el.dispatchEvent(new Event("change", { bubbles: true }));
+                                    return !!el.checked;
+                                }""",
+                                rid,
+                            )):
+                                return True
+                        except Exception:
+                            pass
+                break
+        try:
+            info_hit = page.evaluate(
+                """([needles, name, identity]) => {
+                    const fold=(v)=>String(v||"").replace(/\\s+/g," ").trim().toLowerCase();
+                    const wordHit=(hay, needle)=>{
+                        const h=fold(hay); const n=fold(needle);
+                        if(!n)return false;
+                        if(h===n)return true;
+                        try{return new RegExp("(^|[^a-z0-9])"+n.replace(/[.*+?^${}()|[\\]\\\\]/g,"\\\\$&")+"(?=[^a-z0-9]|$)", "i").test(String(hay||""));}
+                        catch(e){return h.includes(n);}
+                    };
+                    const boxes=Array.from(document.querySelectorAll("input[type=radio]")).filter((el)=>{
+                        const style=getComputedStyle(el);
+                        if(style.display==="none"||style.visibility==="hidden")return false;
+                        const blob=[el.name,el.id].join(" ").toLowerCase();
+                        return blob.includes("gender") || blob.includes("sex") || (name && fold(el.name)===fold(name));
+                    });
+                    for (const needle of needles) {
+                        for (const el of boxes) {
+                            let caption="";
+                            if(el.id){const lab=document.querySelector('label[for="'+el.id+'"]'); if(lab)caption=lab.innerText||"";}
+                            if(!caption && el.closest("label")) caption=el.closest("label").innerText||"";
+                            if(!caption){
+                                let sib=el.nextSibling; const bits=[];
+                                while(sib && bits.length<4){ if(sib.nodeType===3)bits.push(sib.textContent||""); else if(sib.innerText)bits.push(sib.innerText); sib=sib.nextSibling; }
+                                caption=bits.join(" ");
+                            }
+                            if(wordHit(caption, needle) || wordHit(el.value||"", needle) || fold(el.id)===fold(needle) || (identity && el.id===identity && wordHit(caption+" "+el.value, needle))){
+                                const form=el.form;
+                                return {kind:"input",type:"radio",label:(caption||el.value||"").slice(0,120),name:el.name||"",id:el.id||"",row:caption.slice(0,160),form_method:form?(form.getAttribute("method")||"get").toLowerCase():"",form_action:form?(form.getAttribute("action")||""):"",_needle:needle};
+                            }
+                        }
+                    }
+                    return null;
+                }""",
+                [needles, name, identity],
+            )
+        except Exception:
+            return False
+        if not isinstance(info_hit, dict):
+            return False
+        allowed, _reason, _ = self._gateway_authorize(
+            page, "check", info_hit.get("label") or needles[0], info_hit
+        )
+        if not allowed:
+            return False
+        try:
+            return bool(page.evaluate(
+                """([needles, name]) => {
+                    const fold=(v)=>String(v||"").replace(/\\s+/g," ").trim().toLowerCase();
+                    const wordHit=(hay, needle)=>{
+                        const h=fold(hay); const n=fold(needle);
+                        if(!n)return false;
+                        if(h===n)return true;
+                        try{return new RegExp("(^|[^a-z0-9])"+n.replace(/[.*+?^${}()|[\\]\\\\]/g,"\\\\$&")+"(?=[^a-z0-9]|$)", "i").test(String(hay||""));}
+                        catch(e){return h.includes(n);}
+                    };
+                    const boxes=Array.from(document.querySelectorAll("input[type=radio]")).filter((el)=>{
+                        const style=getComputedStyle(el);
+                        if(style.display==="none"||style.visibility==="hidden")return false;
+                        const blob=[el.name,el.id].join(" ").toLowerCase();
+                        return blob.includes("gender") || blob.includes("sex") || (name && fold(el.name)===fold(name));
+                    });
+                    for (const needle of needles) {
+                        for (const el of boxes) {
+                            let caption="";
+                            if(el.id){const lab=document.querySelector('label[for="'+el.id+'"]'); if(lab)caption=lab.innerText||"";}
+                            if(!caption && el.closest("label")) caption=el.closest("label").innerText||"";
+                            if(!caption){
+                                let sib=el.nextSibling; const bits=[];
+                                while(sib && bits.length<4){ if(sib.nodeType===3)bits.push(sib.textContent||""); else if(sib.innerText)bits.push(sib.innerText); sib=sib.nextSibling; }
+                                caption=bits.join(" ");
+                            }
+                            if(wordHit(caption, needle) || wordHit(el.value||"", needle) || fold(el.id)===fold(needle)){
+                                el.checked = true;
+                                el.click();
+                                el.dispatchEvent(new Event("input", { bubbles: true }));
+                                el.dispatchEvent(new Event("change", { bubbles: true }));
+                                return !!el.checked;
+                            }
+                        }
+                    }
+                    return false;
+                }""",
+                [needles, name],
             ))
         except Exception:
             return False
@@ -329,6 +1558,23 @@ class BrowserSession:
             "lmv": ["light motor vehicle", "motor car", "lmv"],
         }.get(vehicle, [])
         if not phrases:
+            return False
+        try:
+            info = page.evaluate("""(phrases) => {
+                const match=(text)=>phrases.some((p)=>String(text||"").toLowerCase().includes(p));
+                let el=Array.from(document.querySelectorAll("select")).find((n)=>Array.from(n.options).some((o)=>match(o.text)));
+                if(!el)el=Array.from(document.querySelectorAll('input[type=radio],input[type=checkbox]')).find((n)=>match((n.closest("tr,fieldset,section,div")||n.parentElement||{}).innerText));
+                if(!el)return null;const row=el.closest("tr,label,li")||el.parentElement;
+                const form=el.form;
+                return {kind:el.tagName.toLowerCase(),type:(el.type||el.tagName).toLowerCase(),label:(row&&row.innerText||"").slice(0,180),row:(row&&row.innerText||"").slice(0,200),form_method:form?(form.getAttribute("method")||"get").toLowerCase():"",form_action:form?(form.getAttribute("action")||""):""};
+            }""", phrases)
+            if not info:
+                return False
+            action = "select" if info and info.get("kind") == "select" else "check"
+            allowed, _reason, _ = self._gateway_authorize(page, action, "vehicle", info)
+            if not allowed:
+                return False
+        except Exception:
             return False
         try:
             return bool(page.evaluate(
@@ -364,35 +1610,41 @@ class BrowserSession:
             return False
 
     def _asks_for_otp_or_captcha(self, page):
+        """True when a visible OTP/CAPTCHA input or request button exists.
+
+        Help text alone is not enough. A Send/Generate OTP button is a live step.
+        """
+        evidence = self._page_evidence(page)
+        if evidence.get("read") is not True:
+            return False
+        if evidence.get("has_otp_control") or evidence.get("has_captcha_control"):
+            return True
         try:
-            return bool(page.evaluate(
-                """() => {
-                    const visible = (item) => {
-                        const style = window.getComputedStyle(item);
-                        const box = item.getBoundingClientRect();
-                        return style.display !== "none"
-                            && style.visibility !== "hidden"
-                            && box.width > 0
-                            && box.height > 0;
-                    };
-                    const nodes = Array.from(document.querySelectorAll("input, textarea"));
-                    return nodes.some((item) => {
-                        if (!visible(item)) return false;
-                        const text = [
-                            item.getAttribute("name"),
-                            item.getAttribute("id"),
-                            item.getAttribute("placeholder"),
-                            item.getAttribute("aria-label")
-                        ].join(" ").toLowerCase();
-                        return text.includes("otp") || text.includes("captcha");
-                    });
-                }"""
-            ))
+            return bool(page.evaluate("""() => {
+                const visible = (el) => {
+                    const r = el.getBoundingClientRect();
+                    const s = getComputedStyle(el);
+                    return s.display !== "none" && s.visibility !== "hidden" && r.width > 0 && r.height > 0;
+                };
+                const cue = /\\b(send|generate|get|resend)\\s*otp\\b|\\botp\\b|captcha/i;
+                return Array.from(document.querySelectorAll(
+                    "button, input[type=button], input[type=submit], a[href], [role=button]"
+                )).some((el) => {
+                    if (!visible(el)) return false;
+                    const text = [el.innerText, el.value, el.getAttribute("aria-label"), el.id, el.name]
+                        .join(" ").replace(/\\s+/g, " ").trim();
+                    return cue.test(text);
+                });
+            }"""))
         except Exception:
             return False
 
     def _dismiss_contactless(self, page):
         """Remove the contactless box. Do not press its blue service buttons."""
+        allowed, reason, _ = self._gateway_authorize(page, "close", "dialog", {"kind": "dialog"})
+        if not allowed:
+            self._show_handoff(page, reason)
+            return False
         removed = False
         script = """() => {
             const title = "contactless licence services";
@@ -424,10 +1676,20 @@ class BrowserSession:
         return removed
 
     def _click_exact_link(self, page, name):
+        # Resolve the link before authorize. A missing menu label must not hand off
+        # while the walker still has other safe ways to move.
+        info = self._control_info(page, name)
+        if not isinstance(info, dict):
+            info = self._link_info(page, name)
+        if not isinstance(info, dict):
+            return False
+        allowed, _reason, info = self._gateway_authorize(page, "click", name, info)
+        if not allowed or not info:
+            return False
         script = """(name) => {
             const wanted = String(name || "").replace(/\\s+/g, " ").trim().toLowerCase();
             if (!wanted) return false;
-            const nodes = Array.from(document.querySelectorAll("a, button, div, span, li, td, p"));
+            const nodes = Array.from(document.querySelectorAll("a[href]"));
             const textOf = (item) => (item.innerText || "").replace(/\\s+/g, " ").trim().toLowerCase();
             let hits = nodes.filter((item) => textOf(item) === wanted);
             if (!hits.length) {
@@ -438,16 +1700,7 @@ class BrowserSession:
             }
             hits.sort((a, b) => textOf(a).length - textOf(b).length);
             if (!hits.length) return false;
-            let target = hits[0];
-            let node = target;
-            while (node && node !== document.body) {
-                if (node.getAttribute("href") || node.getAttribute("onclick")) {
-                    target = node;
-                    break;
-                }
-                node = node.parentElement;
-            }
-            target.click();
+            hits[0].click();
             return true;
         }"""
         for frame in self._frames(page):
@@ -458,33 +1711,256 @@ class BrowserSession:
                 continue
         return False
 
+    def _link_info(self, page, name):
+        """Build control info for an exact/near-exact visible link label."""
+        try:
+            return page.evaluate(
+                """(name) => {
+                    const wanted = String(name || "").replace(/\\s+/g, " ").trim().toLowerCase();
+                    if (!wanted) return null;
+                    const textOf = (item) => (item.innerText || "").replace(/\\s+/g, " ").trim().toLowerCase();
+                    const nodes = Array.from(document.querySelectorAll("a[href]"));
+                    let hits = nodes.filter((item) => textOf(item) === wanted);
+                    if (!hits.length) {
+                        hits = nodes.filter((item) => {
+                            const text = textOf(item);
+                            return text.includes(wanted) && text.length < wanted.length + 20;
+                        });
+                    }
+                    hits.sort((a, b) => textOf(a).length - textOf(b).length);
+                    const el = hits[0];
+                    if (!el) return null;
+                    return {
+                        kind: "a",
+                        type: "link",
+                        role: "link",
+                        label: (el.innerText || "").replace(/\\s+/g, " ").trim(),
+                        name: "",
+                        id: el.id || "",
+                        placeholder: "",
+                        aria_label: el.getAttribute("aria-label") || "",
+                        autocomplete: "",
+                        href: el.getAttribute("href") || "",
+                        row: "",
+                        form_method: "",
+                        form_action: "",
+                    };
+                }""",
+                name,
+            )
+        except Exception:
+            return None
+
     def _page_brief(self, page, needles=None):
         wanted = [str(item) for item in (needles or []) if str(item or "").strip()]
         script = """(needles) => {
             const clean = (value) => String(value || "").replace(/\\s+/g, " ").trim();
+            const captionText = (value) => {
+                const text = clean(value);
+                if (!text || text.length > 80 || !/[a-z0-9\\u0900-\\u097f]/i.test(text)) return "";
+                return text;
+            };
+            const isControl = (node) => node && node.nodeType === 1 && ["INPUT", "SELECT", "TEXTAREA"].includes(node.tagName)
+                && !["hidden", "submit", "button", "reset", "image"].includes((node.getAttribute("type") || "").toLowerCase());
+            const cellParts = (cell) => {
+                const parts = [];
+                const walk = (node) => {
+                    for (const child of Array.from(node.childNodes || [])) {
+                        if (child.nodeType === 3) {
+                            const text = clean(child.textContent);
+                            if (!text) continue;
+                            if (parts.length && parts[parts.length - 1].kind === "text") parts[parts.length - 1].text += " " + text;
+                            else parts.push({kind: "text", text});
+                        } else if (child.nodeType === 1 && !["SCRIPT", "STYLE"].includes(child.tagName)) {
+                            if (isControl(child)) parts.push({kind: "control", node: child});
+                            else walk(child);
+                        }
+                    }
+                };
+                walk(cell);
+                return parts;
+            };
+            const cellControls = (cell) => cellParts(cell).filter((part) => part.kind === "control").map((part) => part.node);
+            const pureText = (cell) => {
+                const parts = cellParts(cell);
+                if (parts.some((part) => part.kind === "control")) return "";
+                return captionText(parts.filter((part) => part.kind === "text").map((part) => part.text).join(" "));
+            };
+            const tableContext = (el) => {
+                const found = {label: "", question: "", section: ""};
+                const headings = Array.from(document.querySelectorAll("h1,h2,h3,h4,h5,h6"));
+                for (let index = headings.length - 1; index >= 0; index -= 1) {
+                    const heading = headings[index];
+                    if (heading.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING) {
+                        const text = captionText(heading.innerText);
+                        if (text) { found.section = text; break; }
+                    }
+                }
+                const cell = el.closest("td, th");
+                const row = el.closest("tr");
+                const cells = row ? Array.from(row.children).filter((node) => node.tagName === "TD" || node.tagName === "TH") : [];
+                if (!cell || !cells.includes(cell)) return found;
+                const parts = cellParts(cell);
+                const controls = parts.filter((part) => part.kind === "control").map((part) => part.node);
+                if (!controls.includes(el)) return found;
+                let caption = "";
+                let start = -1;
+                for (let earlier = cells.indexOf(cell) - 1; earlier >= 0; earlier -= 1) {
+                    if (cellControls(cells[earlier]).length) break;
+                    const text = pureText(cells[earlier]);
+                    if (text) { caption = text; start = earlier; break; }
+                }
+                let ownsCaption = false;
+                if (start >= 0) {
+                    const following = [];
+                    for (const later of cells.slice(start + 1)) {
+                        if (pureText(later)) break;
+                        if (cellControls(later).length) following.push(later);
+                    }
+                    ownsCaption = following.length === 1 && following[0] === cell;
+                }
+                const radios = controls.filter((node) => (node.getAttribute("type") || "").toLowerCase() === "radio");
+                const names = new Set(radios.map((node) => node.getAttribute("name") || ""));
+                const afterText = (node) => {
+                    const from = parts.findIndex((part) => part.kind === "control" && part.node === node);
+                    const bits = [];
+                    for (const part of parts.slice(from + 1)) {
+                        if (part.kind === "control") break;
+                        bits.push(part.text);
+                    }
+                    return captionText(bits.join(" "));
+                };
+                if (radios.length && radios.length === controls.length && names.size === 1 && !names.has("") && ownsCaption) {
+                    found.question = caption;
+                    if (radios.every((node) => afterText(node))) found.label = afterText(el);
+                    return found;
+                }
+                const beforeText = () => {
+                    const seen = [];
+                    let pending = "";
+                    for (const part of parts) {
+                        if (part.kind === "text") pending = clean(pending + " " + part.text);
+                        else { seen.push([part.node, captionText(pending)]); pending = ""; }
+                    }
+                    if (!seen.length || seen.some((item) => !item[1])) return "";
+                    const own = seen.find((item) => item[0] === el);
+                    return own ? own[1] : "";
+                };
+                const writers = controls.filter((node) => (node.getAttribute("type") || "").toLowerCase() !== "radio" && !node.hasAttribute("readonly") && node.readOnly !== true);
+                if (writers.length === 1 && writers[0] === el && ownsCaption && controls.every((node) => node === el || node.hasAttribute("readonly") || node.readOnly === true)) {
+                    found.label = caption;
+                    return found;
+                }
+                if ((el.getAttribute("type") || "").toLowerCase() !== "radio") {
+                    if (controls.length === 1 && controls[0] === el) found.label = (ownsCaption ? caption : "") || beforeText();
+                    else found.label = beforeText();
+                }
+                return found;
+            };
             const visible = (el) => {
                 const style = window.getComputedStyle(el);
                 const box = el.getBoundingClientRect();
                 return style.display !== "none" && style.visibility !== "hidden" && box.width > 8 && box.height > 8;
             };
             const bodyText = clean(document.body ? document.body.innerText : "").slice(0, 1800);
-            const marked = Array.from(document.querySelectorAll("[role=dialog], .ui-dialog, .modal, .popup")).filter(visible);
+            const isCalendar = (el) => {
+                const days = Array.from(el.querySelectorAll("button, [role=gridcell], td, span, div")).filter((item) => {
+                    if (item.children && item.children.length) return false;
+                    return /^(?:[1-9]|[12]\\d|3[01])$/.test(clean(item.textContent));
+                });
+                return days.length >= 28;
+            };
+            const marked = Array.from(document.querySelectorAll("[role=dialog], .ui-dialog, .modal, .popup")).filter((el) => visible(el) && !isCalendar(el));
             const titled = Array.from(document.querySelectorAll("body *")).filter((el) =>
                 visible(el) && clean(el.innerText).toLowerCase().includes("contactless licence services")
             );
+            const controlsIn = (node) => {
+                if (!node) return [];
+                const direct = isControl(node) ? [node] : [];
+                if (node.querySelectorAll) direct.push(...Array.from(node.querySelectorAll("input, select, textarea")).filter(isControl));
+                return direct;
+            };
+            const writerAfter = (labelNode) => {
+                const found = [];
+                let next = labelNode.nextElementSibling;
+                while (next && !found.length) {
+                    found.push(...controlsIn(next));
+                    next = next.nextElementSibling;
+                }
+                const writers = found.filter((item) => item.tagName !== "SELECT" && !["radio", "checkbox"].includes((item.getAttribute("type") || "").toLowerCase()));
+                if (writers.length === 1) return writers[0];
+                return found.length === 1 ? found[0] : null;
+            };
             const controls = [];
             for (const el of Array.from(document.querySelectorAll("a, button, input, select, textarea, [onclick], [role=button], [role=link]"))) {
                 if (!visible(el)) continue;
-                const type = (el.getAttribute("type") || el.tagName).toLowerCase();
+                let type = (el.getAttribute("type") || "").toLowerCase();
+                if (!type) type = el.tagName === "INPUT" ? "text" : el.tagName.toLowerCase();
                 if (type === "hidden") continue;
                 let around = "";
+                const choice = type === "radio" || type === "checkbox";
                 if (el.id) {
                     const lab = Array.from(document.querySelectorAll("label")).find((item) => item.htmlFor === el.id);
                     if (lab) around = lab.innerText || "";
                 }
-                const label = clean(el.innerText || el.value || el.getAttribute("aria-label") || el.getAttribute("placeholder") || around).slice(0, 100);
+                if (!around && !el.getAttribute("aria-label") && el.closest("label")) around = el.closest("label").innerText || "";
+                if (!around && !el.getAttribute("aria-label")) {
+                    let node = el;
+                    for (let depth = 0; depth < 4 && node && !around; depth += 1) {
+                        const previous = node.previousElementSibling;
+                        if (previous && previous.tagName === "LABEL" && writerAfter(previous) === el) around = previous.innerText || "";
+                        node = node.parentElement;
+                    }
+                }
+                // Radio/checkbox: keep visible caption; do not prefer machine value= over label text.
+                if (choice) {
+                    const tight = clean(around);
+                    if (tight && tight.length <= 48) around = tight;
+                    else if (tight) around = tight.slice(0, 48);
+                    else around = "";
+                }
+                const caption = (type === "button" || type === "submit" || el.tagName === "BUTTON" || el.tagName === "A") ? (el.value || el.innerText || "") : "";
+                const context = ["INPUT", "SELECT", "TEXTAREA"].includes(el.tagName) ? tableContext(el) : {label: "", question: "", section: ""};
+                const own = clean(around || el.getAttribute("aria-label") || el.getAttribute("placeholder") || "");
+                // Prefer table/sibling caption ("Technical") over value="technical".
+                const label = clean(own || context.label || caption || (choice ? (el.value || "") : "")).slice(0, 100);
                 if (!label) continue;
-                const item = {kind: el.tagName.toLowerCase(), type: type, label: label};
+                const legendNode = el.closest("fieldset") ? el.closest("fieldset").querySelector("legend") : null;
+                let legend = clean(legendNode ? legendNode.innerText : "") || context.question || (context.section && context.section.toLowerCase() !== label.toLowerCase() ? context.section : "");
+                if (legend && (legend.length > 24 || /registration form|application form|student registration/i.test(legend))) {
+                    legend = "";
+                }
+                // Named radio groups often have a short heading label beside the options, not a fieldset legend.
+                // Do not scrape sibling option labels from neighboring choice DIVs.
+                if (choice && el.getAttribute("name") && (!legend || legend.length > 24 || legend.toLowerCase() === label.toLowerCase())) {
+                    let groupLabel = "";
+                    let node = el.parentElement;
+                    for (let depth = 0; depth < 5 && node && !groupLabel; depth += 1) {
+                        const prev = node.previousElementSibling;
+                        if (prev && prev.tagName === "LABEL" && !prev.htmlFor) {
+                            const text = clean(prev.innerText || "");
+                            if (text && text.length <= 40 && text.toLowerCase() !== label.toLowerCase()) groupLabel = text;
+                        }
+                        node = node.parentElement;
+                    }
+                    if (groupLabel) legend = groupLabel;
+                }
+                const item = {kind: el.tagName.toLowerCase(), type: type, label: label,
+                    href: el.getAttribute("href") || "", name: el.getAttribute("name") || "",
+                    id: el.id || "", placeholder: el.getAttribute("placeholder") || "",
+                    aria_label: el.getAttribute("aria-label") || "", autocomplete: el.getAttribute("autocomplete") || "",
+                    maxlength: el.getAttribute("maxlength") || "",
+                    legend: clean(legend).slice(0, 80),
+                    section: context.section || ""};
+                if (el.tagName === "SELECT") {
+                    const opt = el.options[el.selectedIndex];
+                    item.value = opt ? clean(opt.text) : "";
+                } else if (type === "radio" || type === "checkbox") {
+                    item.checked = !!el.checked;
+                    item.value = el.checked ? (el.value || label || "") : "";
+                } else if (el.tagName === "INPUT" || el.tagName === "TEXTAREA") {
+                    item.value = el.value || "";
+                }
                 const row = el.closest("tr");
                 if (row) {
                     const cells = Array.from(row.children).filter((cell) => !cell.contains(el));
@@ -501,12 +1977,14 @@ class BrowserSession:
                     item.options = first.concat(extra.filter((text) => !first.includes(text))).slice(0, 80);
                 }
                 controls.push(item);
-                if (controls.length >= 40) break;
+                if (controls.length >= 200) break;
             }
             const otp = Array.from(document.querySelectorAll("input, textarea")).some((el) => {
                 if (!visible(el)) return false;
-                const blob = [el.name, el.id, el.getAttribute("placeholder"), el.getAttribute("aria-label")].join(" ").toLowerCase();
-                return blob.includes("otp") || blob.includes("captcha");
+                const type = (el.getAttribute("type") || "text").toLowerCase();
+                if (["hidden", "password", "file", "submit", "button", "radio", "checkbox"].includes(type)) return false;
+                const blob = [el.name, el.id, el.getAttribute("placeholder"), el.getAttribute("aria-label"), el.getAttribute("autocomplete")].join(" ").toLowerCase();
+                return /captcha/.test(blob) || (/\\botp\\b|one[- ]?time|one-time-code/.test(blob) && !/captcha/.test(blob));
             });
             return {dialog: marked.length > 0 || titled.length > 0, otp: otp, text: bodyText, controls: controls};
         }"""
@@ -521,61 +1999,47 @@ class BrowserSession:
             if part.get("text") and len(brief["text"]) < 1800:
                 brief["text"] = (brief["text"] + "\n" + part.get("text")).strip()[:1800]
             for item in part.get("controls") or []:
-                if len(brief["controls"]) >= 40:
+                if len(brief["controls"]) >= 200:
                     break
                 brief["controls"].append(item)
         if self._asks_for_otp_or_captcha(page):
             brief["otp"] = True
+        self._mark_page_safety(page, brief)
         return brief
 
-    def _click_dialog_x(self, page):
-        script = """() => {
-            const visible = (el) => {
-                const style = window.getComputedStyle(el);
-                const box = el.getBoundingClientRect();
-                return style.display !== "none" && style.visibility !== "hidden" && box.width > 0 && box.height > 0;
-            };
-            const isCloser = (el) => {
-                const label = (el.innerText || el.getAttribute("alt") || "").replace(/\\s+/g, " ").trim().toLowerCase();
-                const hint = [
-                    el.getAttribute("class"), el.id,
-                    el.getAttribute("aria-label"), el.getAttribute("title"),
-                    el.getAttribute("alt"), el.getAttribute("src")
-                ].join(" ").toLowerCase();
-                if (hint.includes("learner") || hint.includes("issue of") || label.includes("learner")) return false;
-                return hint.includes("close") || hint.includes("closethick") || label === "x" || label === "×" || label === "close";
-            };
-            const roots = Array.from(document.querySelectorAll("[role=dialog], .ui-dialog, .modal, .popup")).filter(visible);
-            let dialog = roots[0] || null;
-            if (!dialog) {
-                const titled = Array.from(document.querySelectorAll("body *")).filter((el) =>
-                    visible(el) && (el.innerText || "").toLowerCase().includes("contactless licence services")
-                );
-                titled.sort((a, b) => (a.innerText || "").length - (b.innerText || "").length);
-                let node = titled[0] || null;
-                dialog = node;
-                while (node && node.parentElement && node.parentElement !== document.body) {
-                    const parent = node.parentElement;
-                    if (parent.matches("[role=dialog], .ui-dialog, .modal, .popup") || Array.from(parent.querySelectorAll("button, a, span, img, i")).some(isCloser)) {
-                        dialog = parent;
-                        break;
-                    }
-                    node = parent;
-                }
-            }
-            if (!dialog) return false;
-            const closer = Array.from(dialog.querySelectorAll("button, a, span, img, i, div")).filter(visible).find(isCloser);
-            if (!closer) return false;
-            closer.click();
-            return true;
-        }"""
-        for frame in self._frames(page):
+    def _read_screenshot(self, page, marker):
+        """Capture the current view. No model is called."""
+        try:
+            image = page.screenshot(type="png")
+        except Exception:
+            image = b""
+        return {
+            "url": page.url or "",
+            "marker": marker,
+            "image": image if isinstance(image, (bytes, bytearray)) else b"",
+            "readable": bool(image),
+        }
+
+    def _mark_page_safety(self, page, brief):
+        """Use the full-page scan, not the short text sent to the planner."""
+        from app.safety_controller import _page_is_clear
+
+        if not isinstance(brief, dict):
+            return
+        if brief.get("otp"):
+            brief["protected"] = True
+            brief["protected_reason"] = "user_handoff_protected_page"
+            return
+        evidence = self._page_evidence(page)
+        if evidence.get("read") is not True:
             try:
-                if frame.evaluate(script):
-                    return True
+                page.wait_for_timeout(300)
             except Exception:
-                continue
-        return False
+                pass
+            evidence = self._page_evidence(page)
+        clear, reason = _page_is_clear(evidence)
+        brief["protected"] = not clear
+        brief["protected_reason"] = "" if clear else reason
 
     def _remove_top_dialog(self, page):
         script = """() => {
@@ -614,36 +2078,209 @@ class BrowserSession:
         return removed
 
     def _close_dialog(self, page):
-        self._click_dialog_x(page)
-        if self._page_brief(page).get("dialog"):
-            self._remove_top_dialog(page)
+        allowed, reason, _ = self._gateway_authorize(page, "close", "dialog", {"kind": "dialog"})
+        if not allowed:
+            self._show_handoff(page, reason)
+            return False
+        self._remove_top_dialog(page)
         return True
 
-    def _type_labeled(self, page, label, value):
+    def _type_labeled(self, page, label, value, authorized=False):
+        if not authorized:
+            allowed, _reason, info = self._authorize(page, "type", label)
+            if not allowed or not info:
+                return False
         script = """([label, value]) => {
-            const wanted = String(label || "").replace(/\\s+/g, " ").trim().toLowerCase();
+            const clean = (text) => String(text || "").replace(/\\s+/g, " ").trim().toLowerCase();
+            const wanted = clean(label);
             if (!wanted) return false;
-            const nodes = Array.from(document.querySelectorAll("input, textarea"));
-            const node = nodes.find((el) => {
-                const type = (el.getAttribute("type") || "text").toLowerCase();
-                if (["hidden", "password", "file", "submit", "button", "radio", "checkbox"].includes(type)) return false;
-                const blob = [el.name, el.id, el.getAttribute("placeholder"), el.getAttribute("aria-label")].join(" ");
-                let lab = "";
-                if (el.id) {
-                    const found = Array.from(document.querySelectorAll("label")).find((item) => item.htmlFor === el.id);
-                    if (found) lab = found.innerText || "";
+            const qualifying = ["applicant", "father", "mother", "representative", "guardian", "spouse", "office", "residence", "residential"];
+            const writeControl = (el, next) => {
+                const owner = el.tagName === "TEXTAREA" ? window.HTMLTextAreaElement : window.HTMLInputElement;
+                const descriptor = Object.getOwnPropertyDescriptor(owner.prototype, "value");
+                if (descriptor && descriptor.set) descriptor.set.call(el, String(next));
+                else el.value = String(next);
+                el.dispatchEvent(new Event("input", {bubbles: true}));
+                el.dispatchEvent(new Event("change", {bubbles: true}));
+            };
+            const isData = (node) => node && node.nodeType === 1 && ["INPUT", "SELECT", "TEXTAREA"].includes(node.tagName)
+                && !["hidden", "submit", "button", "reset", "image"].includes((node.getAttribute("type") || "").toLowerCase());
+            const controlsIn = (node) => {
+                if (!node) return [];
+                const nested = isData(node) ? [node] : [];
+                if (node.querySelectorAll) nested.push(...Array.from(node.querySelectorAll("input, select, textarea")).filter(isData));
+                return nested;
+            };
+            const writerAfter = (labelNode) => {
+                const found = [];
+                let next = labelNode.nextElementSibling;
+                while (next && !found.length) {
+                    found.push(...controlsIn(next));
+                    next = next.nextElementSibling;
                 }
-                const around = ((el.closest("td, div, p, label") || {}).innerText) || "";
-                const text = (blob + " " + lab + " " + around).replace(/\\s+/g, " ").toLowerCase();
-                if (text.includes("otp") || text.includes("captcha") || text.includes("password")) return false;
-                return text.includes(wanted);
+                const writers = found.filter((item) => item.tagName !== "SELECT" && !["radio", "checkbox"].includes((item.getAttribute("type") || "").toLowerCase()));
+                if (writers.length === 1) return writers[0];
+                return found.length === 1 ? found[0] : null;
+            };
+            const nodes = Array.from(document.querySelectorAll("input, textarea"));
+            const described = nodes.map((el) => {
+                const type = (el.getAttribute("type") || "text").toLowerCase();
+                if (["hidden", "password", "file", "submit", "button", "radio", "checkbox"].includes(type)) return null;
+                let caption = el.getAttribute("aria-label") || "";
+                if (!caption && el.id) {
+                    const found = Array.from(document.querySelectorAll("label")).find((item) => item.htmlFor === el.id);
+                    if (found) caption = found.innerText || "";
+                }
+                if (!caption) {
+                    let node = el;
+                    for (let depth = 0; depth < 4 && node && !caption; depth += 1) {
+                        const previous = node.previousElementSibling;
+                        if (previous && previous.tagName === "LABEL" && writerAfter(previous) === el) caption = previous.innerText || "";
+                        node = node.parentElement;
+                    }
+                }
+                if (!caption) {
+                    const cell = el.closest("td, th");
+                    const row = el.closest("tr");
+                    const cells = row ? Array.from(row.children).filter((node) => node.tagName === "TD" || node.tagName === "TH") : [];
+                    const dataControls = (node) => Array.from(node.querySelectorAll("input,select,textarea")).filter((item) => !["hidden", "submit", "button", "reset", "image"].includes((item.getAttribute("type") || "").toLowerCase()));
+                    if (cell && cells.includes(cell)) {
+                        const index = cells.indexOf(cell);
+                        const inCell = dataControls(cell);
+                        const writers = inCell.filter((node) => (node.getAttribute("type") || "").toLowerCase() !== "radio" && !node.hasAttribute("readonly") && node.readOnly !== true);
+                        if (index > 0 && dataControls(cells[index - 1]).length === 0 && ((inCell.length === 1 && inCell[0] === el) || (writers.length === 1 && writers[0] === el))) {
+                            caption = cells[index - 1].innerText || "";
+                        }
+                    }
+                }
+                const blob = [el.name, el.id, el.getAttribute("placeholder"), el.getAttribute("aria-label"), caption].join(" ").toLowerCase();
+                if (blob.includes("otp") || blob.includes("captcha") || blob.includes("password")) return null;
+                const legendNode = el.closest("fieldset") ? el.closest("fieldset").querySelector("legend") : null;
+                let section = clean(legendNode ? legendNode.innerText : "");
+                if (!section) {
+                    const headings = Array.from(document.querySelectorAll("h1,h2,h3,h4,h5,h6"));
+                    for (let index = headings.length - 1; index >= 0; index -= 1) {
+                        if (headings[index].compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING) {
+                            section = clean(headings[index].innerText);
+                            break;
+                        }
+                    }
+                }
+                const name = clean(caption);
+                const sectionTokens = section.split(/[^a-z0-9]+/).filter(Boolean);
+                const qualified = section && sectionTokens.some((token) => qualifying.includes(token)) && name.indexOf(section) === -1;
+                const full = clean(qualified ? (section + " " + name) : name);
+                return {el, type, max: el.getAttribute("maxlength") || "", full, text: blob + " " + full};
+            }).filter(Boolean);
+            const groups = [];
+            let current = null;
+            described.forEach((item, index) => {
+                const cell = item.max === "1" && item.full;
+                if (cell && current && current.full === item.full && current.last === index - 1) {
+                    current.items.push(item);
+                    current.last = index;
+                    return;
+                }
+                if (current) groups.push(current);
+                current = cell ? {full: item.full, items: [item], last: index} : null;
             });
-            if (!node) return false;
-            node.focus();
-            node.value = String(value);
-            node.dispatchEvent(new Event("input", {bubbles: true}));
-            node.dispatchEvent(new Event("change", {bubbles: true}));
-            return true;
+            if (current) groups.push(current);
+            const cells = groups.filter((group) => group.items && group.items.length >= 2 && group.full === wanted);
+            if (cells.length === 1) {
+                const chars = String(value || "").replace(/\\s+/g, "").split("");
+                if (!chars.length || chars.length > cells[0].items.length) return false;
+                cells[0].items.forEach((item, index) => {
+                    item.el.focus();
+                    writeControl(item.el, chars[index] || "");
+                });
+                return cells[0].items[0].el.value === chars[0];
+            }
+            if (cells.length > 1) return false;
+            const node = described.find((item) => item.max !== "1" && item.text.includes(wanted));
+            if (!node) {
+                const saved = clean(value);
+                const choiceCaption = (el) => {
+                    let caption = el.getAttribute("aria-label") || "";
+                    if (!caption && el.id) {
+                        const found = Array.from(document.querySelectorAll("label")).find((item) => item.htmlFor === el.id);
+                        if (found) caption = found.innerText || "";
+                    }
+                    if (!caption && el.closest("label")) caption = el.closest("label").innerText || "";
+                    if (!caption && el.previousElementSibling && el.previousElementSibling.tagName === "LABEL") {
+                        const sibling = el.previousElementSibling;
+                        let next = sibling.nextElementSibling;
+                        let nextControl = null;
+                        while (next && !nextControl) {
+                            const nextType = (next.getAttribute("type") || "").toLowerCase();
+                            if (["INPUT", "SELECT", "TEXTAREA"].includes(next.tagName) && !["hidden", "submit", "button", "reset", "image"].includes(nextType)) nextControl = next;
+                            else if (next.querySelector) {
+                                const nested = next.querySelector("input,select,textarea");
+                                if (nested) {
+                                    const nestedType = (nested.getAttribute("type") || "").toLowerCase();
+                                    if (!["hidden", "submit", "button", "reset", "image"].includes(nestedType)) nextControl = nested;
+                                }
+                            }
+                            if (!nextControl) next = next.nextElementSibling;
+                        }
+                        if (nextControl === el) caption = sibling.innerText || "";
+                    }
+                    return caption;
+                };
+                const radios = Array.from(document.querySelectorAll("input[type=radio]")).filter((el) => {
+                    const blob = [el.name, el.id, el.getAttribute("aria-label")].join(" ").toLowerCase();
+                    if (blob.includes("otp") || blob.includes("captcha") || blob.includes("password")) return false;
+                    const caption = choiceCaption(el);
+                    const legendNode = el.closest("fieldset") ? el.closest("fieldset").querySelector("legend") : null;
+                    const legend = clean(legendNode ? legendNode.innerText : "");
+                    return (
+                        (legend === wanted && clean(caption) === saved)
+                        || (clean(caption) === wanted && (clean(caption) === saved || clean(el.value) === saved))
+                        || (clean(el.name) === wanted && clean(el.value) === saved)
+                    );
+                });
+                if (radios.length === 1) {
+                    radios[0].checked = true;
+                    radios[0].dispatchEvent(new Event("input", {bubbles: true}));
+                    radios[0].dispatchEvent(new Event("change", {bubbles: true}));
+                    return radios[0].checked === true;
+                }
+                const boxes = Array.from(document.querySelectorAll("input[type=checkbox]")).filter((el) => {
+                    const blob = [el.name, el.id, el.getAttribute("aria-label")].join(" ").toLowerCase();
+                    if (blob.includes("otp") || blob.includes("captcha") || blob.includes("password")) return false;
+                    const caption = choiceCaption(el);
+                    const legendNode = el.closest("fieldset") ? el.closest("fieldset").querySelector("legend") : null;
+                    const legend = clean(legendNode ? legendNode.innerText : "");
+                    const marks = clean(caption) === wanted || legend === wanted || clean(el.name) === wanted;
+                    const valueMatch = !el.value || clean(el.value) === saved || saved.includes(clean(el.value));
+                    return marks && valueMatch;
+                });
+                if (boxes.length !== 1) return false;
+                boxes[0].checked = true;
+                boxes[0].dispatchEvent(new Event("input", {bubbles: true}));
+                boxes[0].dispatchEvent(new Event("change", {bubbles: true}));
+                return boxes[0].checked === true;
+            }
+            const combo = (node.el.getAttribute("role") || "").toLowerCase() === "combobox"
+                || ["list", "both"].includes((node.el.getAttribute("aria-autocomplete") || "").toLowerCase());
+            if (combo) {
+                const fold = (text) => String(text || "").replace(/\\s+/g, " ").trim().toLowerCase();
+                const want = fold(value);
+                node.el.focus();
+                writeControl(node.el, value);
+                const options = Array.from(document.querySelectorAll("[role=listbox] [role=option]"));
+                const exact = options.filter((option) => fold(option.textContent) === want && !fold(option.textContent).startsWith("select ") && !fold(option.textContent).startsWith("choose "));
+                if (exact.length !== 1) {
+                    writeControl(node.el, "");
+                    node.el.blur();
+                    return false;
+                }
+                exact[0].click();
+                return fold(node.el.value) === want;
+            }
+            node.el.focus();
+            writeControl(node.el, value);
+            node.el.blur();
+            return node.el.value === String(value);
         }"""
         for frame in self._frames(page):
             try:
@@ -654,11 +2291,24 @@ class BrowserSession:
         return False
 
     def _perform_action(self, page, action, profile):
+        if self._actor != "ai" or self._handoff_required:
+            return False
+        if self._planned_url and (page.url or "") != self._planned_url:
+            self._show_handoff(page, "stale_page_action")
+            return False
+        if self._planned_marker:
+            if self._brief_marker(self._page_brief(page)) != self._planned_marker:
+                self._show_handoff(page, "stale_page_action")
+                return False
         name = str(action.get("action") or "")
         if name == "close":
             return self._close_dialog(page)
         if name == "click":
             target = str(action.get("target") or "")
+            allowed, reason, _info = self._authorize(page, "click", target)
+            if not allowed:
+                self._show_handoff(page, reason)
+                return False
             clicked = False
             try:
                 with page.expect_navigation(wait_until="domcontentloaded", timeout=5000):
@@ -668,32 +2318,151 @@ class BrowserSession:
             return clicked
         if name == "select":
             value = str(action.get("value") or "")
-            return self._commit_select(page, [value], navigate=False) in {"set", "already"}
+            allowed, _reason, _info = self._authorize(page, "select", str(action.get("target") or ""))
+            if not allowed:
+                return False
+            result = self._commit_select(page, [value], navigate=False)
+            if result == "already":
+                self._mark_satisfied(action.get("target"))
+            return result in {"set", "already"}
+        if name == "check":
+            target = str(action.get("target") or "")
+            value = str(action.get("value") or "")
+            allowed, _reason, info = self._authorize(page, "check", target)
+            if not allowed:
+                return False
+            return self._check_choice(page, target, value, info)
+        if name == "type" and action.get("source") == "registration":
+            return self._type_registration(page, action)
         if name == "type":
             from app.profile_parts import written_value
 
             key = str(action.get("profile_key") or "")
             saved = profile if isinstance(profile, dict) else {}
             target = str(action.get("target") or "")
-            value = written_value(key, saved.get(key), target)
+            allowed, _reason, _info = self._authorize(page, "type", target)
+            if not allowed:
+                return False
+            if action.get("source") == "session":
+                value = str(action.get("value") or "")
+            else:
+                field = target
+                if isinstance(_info, dict):
+                    field = {
+                        "label": _info.get("label") or target,
+                        "placeholder": _info.get("placeholder") or "",
+                        "id": _info.get("id") or "",
+                        "name": _info.get("name") or "",
+                        "type": _info.get("type") or "",
+                    }
+                value = written_value(key, saved.get(key), field)
             if not value:
                 return False
             return self._type_labeled(page, target, value)
         return False
 
-    def apply_ai_guide(self, profile=None, learner_choice=None, decide=None):
-        """Let Gemini move through the open site, then return the page it stops on.
+    def _type_registration(self, page, action):
+        """Type one resolved number, then drop it. The plan never stores it."""
+        from app.safety_controller import classify_action
+        from app.registration_resolver import resolve_registration
+
+        target = str(action.get("target") or "")
+        done_key = (str(page.url or ""), target)
+        if done_key in self._registration_done:
+            self._mark_satisfied(target)
+            return True
+        if self._planned_url and (page.url or "") != self._planned_url:
+            self._show_handoff(page, "stale_page_action")
+            return False
+        info = self._control_info(page, target, "input")
+        allowed, reason = classify_action({
+            "action": "type",
+            "target": target,
+            "source": "registration",
+            "record_id": action.get("record_id"),
+            "value": "",
+        }, info)
+        if not allowed:
+            self._skip(target, reason)
+            return False
+        decision = None
+        for proposal in (self._workflow_plan or {}).get("proposals") or []:
+            if str(proposal.get("field_label") or "") == target and isinstance(proposal.get("decision"), dict):
+                decision = proposal.get("decision")
+                break
+        found = resolve_registration({
+            "board_context": getattr(self, "_registration_context", None),
+            "decision": decision,
+            "profile_id": (getattr(self, "_registration_identity", None) or {}).get("profile_id"),
+            "owner_user_id": (getattr(self, "_registration_identity", None) or {}).get("owner_user_id"),
+            "field_label": target,
+            "page_text": target,
+        })
+        value = found.get("registration_value") if found.get("status") == "resolved" else ""
+        found["registration_value"] = ""
+        if not value:
+            self._skip(target, found.get("reason") or "not_resolved")
+            return False
+        try:
+            typed = self._type_labeled(page, target, value, authorized=True)
+        finally:
+            value = ""
+        if typed:
+            self._registration_done.add(done_key)
+            self._mark_satisfied(target)
+            self.registration_note = "typed_locally"
+        return bool(typed)
+
+    def apply_ai_guide(self, profile=None, learner_choice=None, decide=None, profile_id=None, board_context=None, registration_identity=None, proposer=None):
+        """Let the model guide any open form; Python applies answers and safe Next.
 
         Popups are closed. OTP, CAPTCHA, and payment are not touched.
-        With no model, a saved learner choice still uses the local walker.
+        With no model and no saved answers, the universal workflow runs instead.
         """
         from app.gemini_operator import next_action
 
         page = self._live_page()
         if page is None:
             raise RuntimeError("no local page is open")
-        chooser = decide or next_action
+        # After the person finishes OTP/CAPTCHA/eKYC, clear yellow-bar handoff
+        # when the page is safe again so name/address fill can continue once.
+        if self._handoff_required and not self.resume_when_clear():
+            return page.content()
+        if self._actor != "ai":
+            return page.content()
+        from app.profile_document_verification import filling_gate
+
+        blocked = filling_gate(profile_id)
+        if blocked:
+            self._verification_block = blocked
+            self._show_handoff(page, "profile_document_mismatch")
+            return page.content()
         choice = learner_choice if isinstance(learner_choice, dict) else {}
+        self._learner_focus = bool(choice)
+        if decide is None and not choice:
+            self._learner_focus = False
+            # AI-first: if no explicit proposer, use attached FormBharatAgent provider.
+            guide_proposer = proposer
+            if guide_proposer is None:
+                agent = getattr(self, "formbharat_agent", None)
+                provider = getattr(agent, "provider", None) if agent is not None else None
+                if provider is not None and getattr(provider, "available", lambda: False)():
+                    try:
+                        from app.agent_brain import field_proposer
+
+                        guide_proposer = field_proposer(
+                            provider, usage=getattr(agent, "usage", None),
+                        )
+                    except Exception:
+                        guide_proposer = getattr(agent, "_semantic_ask", None)
+            return self._apply_universal_workflow(
+                profile,
+                profile_id=profile_id,
+                board_context=board_context,
+                registration_identity=registration_identity,
+                proposer=guide_proposer,
+            )
+        chooser = decide or next_action
         self._learner_choice = choice
         needles = []
         if choice.get("state"):
@@ -701,69 +2470,1498 @@ class BrowserSession:
         needles.extend(_district_needles(choice.get("district")))
         seen = {}
         acted = False
+        self._reset_report()
+        self._planned_url = None
+        self._planned_marker = None
+        # AI decides; Python only applies saved answers and safe progression.
         for _ in range(10):
             page = self._live_page()
-            if choice.get("state") and "stateselection" in (page.url or "").lower():
-                if self._commit_select(page, [choice.get("state")], navigate=True) == "set":
-                    acted = True
-                    continue
-            elif choice:
-                self._commit_select(page, _district_needles(choice.get("district")), navigate=False)
-                self._choose_vehicle(page, str(choice.get("vehicle") or ""))
+            if self._handoff_required:
+                if not self.resume_when_clear():
+                    break
+                page = self._live_page()
+            # Deterministic fill first — model is optional for known profile fields.
+            self._apply_saved_answers(page, choice, profile)
             brief = self._page_brief(page, needles)
+            if brief.get("dialog"):
+                self._remove_top_dialog(page)
+                acted = True
+                continue
+            self._apply_saved_answers(page, choice, profile)
+            page = self._live_page()
+            brief = self._page_brief(page, needles)
+            if brief.get("protected") or brief.get("otp") or self._asks_for_otp_or_captcha(page):
+                # Mobile and other safe profile fields still fill; CAPTCHA/OTP stay user-owned.
+                self._apply_saved_answers(page, choice, profile)
+                for _ in range(3):
+                    self._fill_safe_profile_fields(page, profile)
+                    page = self._live_page()
+                self._show_handoff(
+                    page,
+                    brief.get("protected_reason") or "user_handoff_protected_page",
+                )
+                break
             marker = (brief.get("url") or "") + "\n" + ("1" if brief.get("dialog") else "0") + "\n" + (brief.get("text") or "")[:300]
             seen[marker] = seen.get(marker, 0) + 1
             if seen[marker] >= 3:
                 break
             action = chooser(brief, profile, learner_choice)
             if not isinstance(action, dict) or action.get("action") in (None, "", "stop"):
+                reason = ""
+                if isinstance(action, dict):
+                    reason = str(action.get("reason") or "").strip()
+                # Explicit handoff reasons must pause immediately — do not try Next/Submit first.
+                if reason.startswith("user_handoff") or reason in {
+                    "otp_or_captcha", "user_only", "wrong_service", "bad_page",
+                }:
+                    self._show_handoff(page, reason)
+                    break
+                page = self._live_page()
+                if self._try_safe_progression(page):
+                    acted = True
+                    continue
+                # Otherwise stop quietly: saved answers and progression are done.
                 break
-            if not self._perform_action(page, action, profile):
+            self._planned_url = brief.get("url")
+            self._planned_marker = self._brief_marker(brief)
+            done = self._perform_action(page, action, profile)
+            self._planned_url = None
+            self._planned_marker = None
+            if not done:
+                if self._handoff_required:
+                    break
+                if action.get("action") in _FIELD_ACTIONS:
+                    if not any(item["field"] == str(action.get("target") or "")[:80] for item in self._skipped):
+                        self._skip(action.get("target"), "user_handoff_action_failed")
+                    continue
+                page = self._live_page()
+                if self._try_safe_progression(page):
+                    acted = True
+                    continue
                 break
             acted = True
             self._wait_page(page)
+            page = self._live_page()
+            if self._submission_blocked:
+                self._show_handoff(page, "network_action_blocked")
+                break
+            if page.evaluate("window.__fbSafetyStop || ''"):
+                self._show_handoff(page, "form_submit_blocked")
+                break
         page = self._live_page()
         try:
             page.wait_for_load_state("domcontentloaded", timeout=8000)
         except Exception:
             pass
-        if choice.get("district"):
-            self._commit_select(page, _district_needles(choice.get("district")), navigate=False)
-        if choice.get("vehicle"):
-            self._choose_vehicle(page, str(choice.get("vehicle") or ""))
-        text = self._page_text(page)
-        stuck_early = "stateselection" in (page.url or "").lower() or "contactless licence services" in text.lower()
-        if choice and stuck_early and callable(getattr(self, "apply_learner_choices", None)):
-            return self.apply_learner_choices(choice)
-        if not acted and choice and callable(getattr(self, "apply_learner_choices", None)):
-            return self.apply_learner_choices(choice)
+        self._apply_saved_answers(page, choice, profile)
         self.url = page.url
-        return page.content()
+        return self._content(page)
+
+    def _actions_for_plan(self, planned):
+        """Safe fills still run when a question is waiting. Next does not."""
+        actions = list((planned or {}).get("actions") or [])
+        plan = (planned or {}).get("plan") or {}
+        if plan.get("stop") == "need_answer":
+            return [item for item in actions if item.get("action") in {"type", "select", "check"}]
+        if plan.get("stop"):
+            return []
+        return actions
+
+    def _apply_universal_workflow(self, profile, profile_id=None, board_context=None, registration_identity=None, proposer=None):
+        """Fill and move through a generic form without a site-specific script.
+
+        Each page is planned again. A saved learner-licence walk is not used.
+        Session answers are not copied into the permanent profile.
+        """
+        from app.form_workflow import MAX_OBSERVATIONS, WorkflowSession
+        from app.generic_executor import step
+
+        if not isinstance(getattr(self, "workflow_session", None), WorkflowSession):
+            self.workflow_session = WorkflowSession()
+        session = self.workflow_session
+        self._workflow_plan = None
+        self._learner_focus = False
+        if self._handoff_required and not self.resume_when_clear():
+            page = self._live_page()
+            return self._content(page) if page is not None else ""
+        for _ in range(6):
+            page = self._live_page()
+            if page is None or self._actor != "ai" or self._handoff_required:
+                break
+            from app.form_attachments import document_facts
+            from app.page_observation import needs_vision, observe, page_marker
+            from app.safety_controller import _page_is_clear
+
+            docs = None
+            if isinstance(profile_id, int) and not isinstance(profile_id, bool):
+                docs = document_facts(profile_id)
+            brief = self._page_brief(page)
+            evidence = self._page_evidence(page)
+            otp_challenge = self._asks_for_otp_or_captcha(page)
+            # Application pages often include an OTP box beside normal fields.
+            # Fill safe profile fields always; gateway blocks OTP/CAPTCHA/password.
+            # OTP-only challenge pages still skip inventing values into secrets.
+            self._fill_safe_profile_fields(page, profile, documents=docs)
+            brief = self._page_brief(page)
+            evidence = self._page_evidence(page)
+
+            marker = page_marker(brief.get("url") or page.url or "", brief.get("controls") or [])
+            dom = {
+                "url": brief.get("url") or page.url or "",
+                "marker": marker,
+                "controls": brief.get("controls") or [],
+                "evidence": evidence,
+            }
+            screenshot = self._read_screenshot(page, marker) if needs_vision(brief.get("controls") or []) else None
+            observation = observe(
+                dom,
+                screenshot=screenshot,
+                fresh=dom,
+                reader=getattr(self, "vision_reader", None),
+            )
+            if observation.get("vision_stop"):
+                self._show_handoff(page, observation.get("vision_stop") or "user_handoff_ambiguous_control")
+                break
+            file_fields = []
+            text_fields = []
+            for item in observation.get("fields") or []:
+                if str(item.get("type") or "").lower() == "file":
+                    file_fields.append(item)
+                else:
+                    text_fields.append(item)
+            # OTP/password boxes stay in observation for handoff, but AI plans
+            # only over non-secret fields.
+            safe_text_fields = []
+            for item in text_fields:
+                blob = " ".join(
+                    str(item.get(key) or "")
+                    for key in ("id", "name", "label", "placeholder", "type")
+                ).casefold()
+                if any(token in blob for token in ("otp", "captcha", "password", "passcode", "cvv")):
+                    continue
+                if str(item.get("type") or "").lower() == "password":
+                    continue
+                safe_text_fields.append(item)
+            text_view = dict(observation)
+            text_view["fields"] = safe_text_fields
+            evidence_for_plan = dict(text_view.get("evidence") or {})
+            evidence_for_plan["page_text"] = brief.get("text") or ""
+            text_view["evidence"] = evidence_for_plan
+            application_fields_present = bool(safe_text_fields or file_fields)
+            # AI-first live path: understand + plan via ModelProvider when available.
+            # Python still validates; proposer below handles unmapped fields.
+            # Failures never invent values — workflow continues on rules.
+            # OTP beside application fields does not disable AI for safe fields.
+            agent = getattr(self, "formbharat_agent", None)
+            if agent is not None and getattr(agent, "workflow", None) is not session:
+                try:
+                    agent.workflow = session
+                except Exception:
+                    pass
+            provider = getattr(agent, "provider", None) if agent is not None else None
+            if (
+                provider is not None
+                and getattr(provider, "available", lambda: False)()
+                and (application_fields_present or not otp_challenge)
+            ):
+                try:
+                    from app import agent_brain
+
+                    usage = getattr(agent, "usage", None)
+                    understood = agent_brain.understand(
+                        provider,
+                        text_view,
+                        session=session,
+                        profile=profile,
+                        documents=docs,
+                        usage=usage,
+                    )
+                    session.last_ai_understanding = understood
+                    ai_u = (understood or {}).get("understanding") or {}
+                    if understood.get("ok") and ai_u.get("handoff"):
+                        self._show_handoff(
+                            page,
+                            understood.get("handoff_reason") or ai_u.get("handoff_reason") or "ai_handoff",
+                        )
+                        break
+                    planned_ai = agent_brain.plan(
+                        provider,
+                        text_view,
+                        session=session,
+                        profile=profile,
+                        documents=docs,
+                        understanding=ai_u if understood.get("ok") else None,
+                        usage=usage,
+                    )
+                    session.last_ai_plan = planned_ai
+                    ai_p = (planned_ai or {}).get("plan") or {}
+                    if planned_ai.get("ok") and ai_p.get("handoff"):
+                        self._show_handoff(
+                            page,
+                            planned_ai.get("handoff_reason") or ai_p.get("handoff_reason") or "ai_handoff",
+                        )
+                        break
+                except Exception:
+                    session.last_ai_understanding = {"ok": False, "error": "brain_exception"}
+            # Ensure field_proposer is attached so unmapped labels can use Gemini
+            # when the live agent has a provider but apply_ai_guide passed none.
+            live_proposer = proposer
+            if live_proposer is None and provider is not None and getattr(provider, "available", lambda: False)():
+                try:
+                    from app.agent_brain import field_proposer
+
+                    live_proposer = field_proposer(
+                        provider, usage=getattr(agent, "usage", None),
+                    )
+                except Exception:
+                    live_proposer = getattr(agent, "_semantic_ask", None)
+            planned = step(
+                text_view,
+                profile,
+                documents=docs,
+                session=session,
+                board_context=board_context,
+                registration_identity=registration_identity,
+                proposer=live_proposer,
+            )
+            plan = planned["plan"]
+            self._workflow_plan = plan
+            self._registration_context = board_context
+            self._registration_identity = registration_identity
+            registration_actions = [
+                item for item in planned.get("actions") or []
+                if item.get("source") == "registration" and item.get("action") == "type"
+            ]
+            page_clear, clear_reason = _page_is_clear(evidence) if evidence.get("read") is True else (False, "")
+            # Live challenge / unreadable still hand off. Cue-only protected text, or
+            # "nowhere left to click" on an already-filled clear page, must not flip to human.
+            # Registration numbers may still type on a protected page; profile fills do not.
+            # OTP beside normal application fields is not an immediate full-page stop —
+            # safe actions run first; user handoff for OTP follows afterward.
+            otp_only_challenge = bool(otp_challenge and not application_fields_present)
+            live_block = bool(
+                otp_only_challenge
+                or (brief.get("protected") and not page_clear and not application_fields_present)
+                or plan.get("stop") in {"unreadable", "bounded_retry"}
+                or (plan.get("stop") == "protected" and not page_clear and not application_fields_present)
+                or (plan.get("stop") == "no_safe_progress" and not page_clear)
+            )
+            if live_block:
+                for action in registration_actions:
+                    self._perform_action(page, action, profile)
+                self.registration_note = "typed_locally" if self._registration_done else "not_typed"
+                if otp_challenge and plan.get("stop") != "protected":
+                    self._workflow_plan = dict(plan)
+                    self._workflow_plan["stop"] = "protected"
+                    self._workflow_plan["reason"] = "user_handoff_protected_page"
+                self._show_handoff(
+                    page,
+                    plan.get("reason")
+                    or clear_reason
+                    or brief.get("protected_reason")
+                    or "user_handoff_protected_page",
+                )
+                break
+            defer_otp_handoff = bool(otp_challenge and application_fields_present)
+            if plan.get("stop") == "no_safe_progress" and page_clear:
+                # Finished forms with fields stay AI. Empty/error pages still hand off.
+                if not text_fields and not file_fields:
+                    self._show_handoff(
+                        page,
+                        plan.get("reason") or "user_handoff_no_safe_progress",
+                    )
+                break
+            if plan.get("stop") in {"unreadable", "bounded_retry"}:
+                self._show_handoff(page, plan.get("reason") or "user_handoff_ambiguous_progression")
+                break
+            # need_answer: still run deterministic fills for mapped profile keys.
+            # True gaps (education, unknown labels, files) keep need_answer.
+            if plan.get("stop") == "need_answer":
+                self._fill_safe_profile_fields(page, profile, documents=docs)
+                remaining = []
+                for question in plan.get("questions") or []:
+                    if not isinstance(question, dict):
+                        continue
+                    key = str(question.get("profile_key") or "").strip()
+                    # Only drop a false-positive empty-key ask when the profile
+                    # already supplied a value that safe-fill could write.
+                    if (
+                        question.get("kind") == "missing"
+                        and not key
+                        and self._question_already_filled(page, question, profile)
+                    ):
+                        continue
+                    remaining.append(question)
+                plan["questions"] = remaining
+                if not remaining and not file_fields:
+                    plan["stop"] = ""
+                    plan["reason"] = ""
+                self._workflow_plan = plan
+            actions = self._actions_for_plan(planned)
+            file_questions = []
+            if not self._handoff_required and not self._submission_blocked:
+                file_questions = self._review_live_files(
+                    page, file_fields, profile_id, session, show=False,
+                )
+                if file_questions:
+                    plan["questions"] = list(plan.get("questions") or []) + file_questions
+                    plan["stop"] = "need_answer"
+                    plan["reason"] = "a document needs a decision"
+                    plan["advance"] = None
+                    actions = [item for item in actions if item.get("action") != "click"]
+                    planned["actions"] = [
+                        item for item in planned["actions"] if item.get("action") != "click"
+                    ]
+                self._workflow_plan = plan
+            for action in actions:
+                if action.get("action") == "reobserve":
+                    break
+                overlay = dict(profile or {})
+                if action.get("source") == "session" and action.get("profile_key"):
+                    overlay[action["profile_key"]] = action.get("value")
+                self._planned_url = observation["url"]
+                self._planned_marker = self._brief_marker(brief)
+                before_controls = self._control_signature(page)
+                done = self._perform_action(page, action, overlay)
+                if done and action.get("action") == "select":
+                    self._wait_for_control_change(page, before_controls)
+                self._planned_url = None
+                self._planned_marker = None
+                if self._handoff_required or self._submission_blocked:
+                    break
+            if getattr(self, "_pending_offer", None) and not self._handoff_required:
+                self._show_attachment_consent(page, self._pending_offer)
+            if self._handoff_required:
+                break
+            if self._submission_blocked:
+                self._show_handoff(page, "network_action_blocked")
+                break
+            # After safe fills/actions, pause for user-owned OTP/CAPTCHA on mixed pages.
+            if defer_otp_handoff:
+                self._show_handoff(page, "user_handoff_otp_or_captcha")
+                break
+            fresh = self._page_brief(page)
+            if fresh.get("otp") or (
+                fresh.get("protected")
+                and fresh.get("protected_reason") == "user_handoff_protected_page"
+            ):
+                self._show_handoff(
+                    page,
+                    fresh.get("protected_reason") or "user_handoff_protected_page",
+                )
+                break
+            identity = observation.get("marker") or marker
+            still_room = session.observations.get(identity, 0) < MAX_OBSERVATIONS
+            pending_files = bool(file_questions) or bool(getattr(self, "_pending_offer", None))
+            if (
+                any(item.get("action") == "reobserve" for item in planned["actions"])
+                and still_room
+                and not pending_files
+            ):
+                continue
+            if plan.get("stop") == "need_answer":
+                self._network_permit = None
+                self._planned_url = None
+                self._planned_marker = None
+                break
+            if not any(item.get("action") == "click" for item in planned["actions"]):
+                break
+            self._wait_page(page)
+        page = self._live_page()
+        self.url = page.url if page is not None else self.url
+        return self._content(page) if page is not None else ""
 
     def _fill_saved_choices(self, page, state, district, vehicle):
         self._commit_select(page, [state], navigate=False)
         self._commit_select(page, _district_needles(district), navigate=False)
         self._choose_vehicle(page, vehicle)
 
-    def apply_learner_choices(self, choice):
-        """Choose the saved state, district, vehicle, and auth on the open site.
+    def _apply_saved_answers(self, page, choice=None, profile=None):
+        """Write saved choice/profile values onto matching controls on any form.
 
-        The app moves through the learner pages until the name form, OTP,
-        or CAPTCHA. It does not press the name form's final Submit.
+        OTP, CAPTCHA, password, and payment controls stay blocked by the gateway.
+        """
+        if page is None or self._actor != "ai" or self._handoff_required:
+            return False
+        choice = choice if isinstance(choice, dict) else {}
+        profile = profile if isinstance(profile, dict) else {}
+        applied = False
+        state = str(choice.get("state") or "").strip()
+        district = str(choice.get("district") or "").strip()
+        vehicle = str(choice.get("vehicle") or "").strip()
+        auth = str(choice.get("auth") or "").strip()
+        category = str(choice.get("category") or "").strip()
+        service = str(choice.get("service") or choice.get("entry") or "").strip()
+        licence = str(choice.get("licence") or choice.get("licence_status") or "").strip()
+        if state:
+            navigate = bool(self._has_select_option(page, state))
+            result = self._commit_select(page, [state], navigate=navigate)
+            if result in {"set", "already"}:
+                applied = True
+                self._mark_satisfied(state)
+            elif self._click_exact_link(page, state):
+                self._wait_page(page)
+                applied = True
+                self._mark_satisfied(state)
+        if district and self._commit_select(page, _district_needles(district), navigate=False) in {
+            "set", "already",
+        }:
+            applied = True
+        if vehicle and self._choose_vehicle(page, vehicle):
+            applied = True
+        if category and self._commit_select(page, [category], navigate=False) in {"set", "already"}:
+            applied = True
+        if licence and self._check_containing(page, licence):
+            applied = True
+        if auth:
+            auth_needle = {
+                "sarathi": "Sarathi Mobile",
+                "aadhaar": "Aadhaar Authentication",
+            }.get(auth.casefold(), auth)
+            if self._check_containing(page, auth_needle):
+                applied = True
+        if service and self._click_exact_link(page, service):
+            self._wait_page(page)
+            applied = True
+        # Extra choice values: try as select option or radio/checkbox label.
+        reserved = {
+            "state", "district", "vehicle", "auth", "category", "service", "entry",
+            "licence", "licence_status",
+        }
+        for key, raw in choice.items():
+            if str(key).casefold() in reserved:
+                continue
+            value = str(raw or "").strip()
+            if not value:
+                continue
+            if self._commit_select(page, [value], navigate=False) in {"set", "already"}:
+                applied = True
+            elif self._check_containing(page, value):
+                applied = True
+        if self._fill_safe_profile_fields(page, profile):
+            applied = True
+        return applied
+
+    def _question_already_filled(self, page, question, profile=None):
+        """True when a blank need_answer caption already holds a safe profile value."""
+        if page is None or not isinstance(question, dict):
+            return False
+        from app.field_understanding import understand_field
+        from app.form_workflow import fields_from_controls, reading_field
+        from app.profile_parts import written_value
+
+        en = str(question.get("en") or "")
+        brief = self._page_brief(page)
+        for field in fields_from_controls(brief.get("controls") or []):
+            box = reading_field(field)
+            label = str(box.get("label") or "").strip()
+            if not label or f'"{label}"' not in en:
+                continue
+            decision = understand_field(box, profile=profile)
+            key = str(decision.get("profile_key") or "").strip()
+            if not key or decision.get("ambiguous"):
+                return False
+            expected = written_value(key, (profile or {}).get(key), box)
+            if not expected:
+                return False
+            shown = " ".join(str(box.get("value") or "").split())
+            return shown.casefold() == " ".join(expected.split()).casefold()
+        return False
+
+    def _select_by_identity(self, page, info, value):
+        """Set one select by id/name to a saved option (district needles allowed)."""
+        if page is None or not isinstance(info, dict):
+            return False
+        identity = str(info.get("id") or "").strip()
+        name = str(info.get("name") or "").strip()
+        if not identity and not name:
+            return bool(self._commit_select(page, _district_needles(value), navigate=False))
+        needles = _district_needles(value)
+        if not needles:
+            return False
+        target = (
+            str(info.get("label") or "").strip()
+            or identity
+            or name
+            or "field"
+        )
+        allowed, _reason, _ = self._gateway_authorize(page, "select", target, info)
+        if not allowed:
+            return False
+        try:
+            result = page.evaluate(
+                """([id, name, needles]) => {
+                    const fold = (v) => String(v || "").replace(/\\s+/g, " ").trim().toLowerCase();
+                    let el = id ? document.getElementById(id) : null;
+                    if (!el && name) {
+                      const safe = String(name).replace(/\\\\/g, "\\\\\\\\").replace(/"/g, '\\\\"');
+                      el = document.querySelector('select[name="' + safe + '"]');
+                    }
+                    if (!el || el.tagName !== "SELECT") return "";
+                    for (const needle of needles) {
+                      const want = fold(needle);
+                      if (!want || want.startsWith("--")) continue;
+                      const option = Array.from(el.options).find((item) => {
+                        const text = fold(item.text);
+                        return text === want || text.includes(want) || fold(item.value) === want;
+                      });
+                      if (!option || fold(option.text).startsWith("--")) continue;
+                      const cur = el.options[el.selectedIndex];
+                      if (cur && fold(cur.text) === fold(option.text)) return "already";
+                      el.value = option.value;
+                      if (typeof el.onchange === "function") {
+                        el.onchange();
+                      } else {
+                        el.dispatchEvent(new Event("input", { bubbles: true }));
+                        el.dispatchEvent(new Event("change", { bubbles: true }));
+                        if (window.jQuery) {
+                          try { window.jQuery(el).trigger("change"); } catch (error) {}
+                        }
+                      }
+                      return "set";
+                    }
+                    return "";
+                }""",
+                [identity, name, needles],
+            )
+        except Exception:
+            return False
+        return result in {"set", "already"}
+
+    @staticmethod
+    def _blob_rejects_profile_key(blob, profile_key):
+        """True when this control must not receive that profile value."""
+        text = " ".join(str(blob or "").casefold().split())
+        key = str(profile_key or "").strip().casefold()
+        if not text or not key:
+            return False
+        if any(word in text for word in ("otp", "captcha", "password", "passcode", "payment")):
+            return True
+        if key == "pincode":
+            # Never let a PIN land in name/mobile/relation/email boxes.
+            if any(
+                word in text
+                for word in (
+                    "mobile", "phone", "email", "fname", "lname", "mname",
+                    "swdm", "relation", "gender", "dob", "birth", "age",
+                    "house", "street", "village", "cov",
+                )
+            ):
+                return True
+            if "pin" not in text and "zip" not in text and "postal" not in text:
+                return True
+        if key == "mobile":
+            if any(word in text for word in ("pin", "zip", "email", "captcha", "otp", "name", "swdm")):
+                if "mobile" not in text and "phone" not in text:
+                    return True
+        if key in {"name", "father_name", "mother_name"}:
+            if any(word in text for word in ("pin", "mobile", "phone", "email", "otp", "captcha")):
+                return True
+        return False
+
+    def _read_control_value(self, page, info):
+        """Read the current DOM value for one control by exact id/name."""
+        if page is None or not isinstance(info, dict):
+            return ""
+        try:
+            return str(page.evaluate(
+                """([id, name]) => {
+                    let el = id ? document.getElementById(id) : null;
+                    if (!el && name) {
+                      const safe = String(name).replace(/\\\\/g, "\\\\\\\\").replace(/"/g, '\\\\"');
+                      el = document.querySelector('[name="' + safe + '"]');
+                    }
+                    if (!el) return "";
+                    const type = (el.getAttribute("type") || el.tagName || "").toLowerCase();
+                    if (type === "checkbox" || type === "radio") return el.checked ? (el.value || "1") : "";
+                    if (el.tagName === "SELECT") {
+                      const opt = el.options[el.selectedIndex];
+                      return opt ? String(opt.text || opt.value || "").trim() : "";
+                    }
+                    return String(el.value || "").trim();
+                }""",
+                [str(info.get("id") or ""), str(info.get("name") or "")],
+            ) or "")
+        except Exception:
+            return ""
+
+    def _clear_control_value(self, page, info):
+        """Clear a contaminated text control by exact id."""
+        identity = str((info or {}).get("id") or "").strip()
+        if not identity or page is None:
+            return False
+        try:
+            return bool(page.evaluate(
+                """(id) => {
+                    const el = document.getElementById(id);
+                    if (!el) return false;
+                    const type = (el.getAttribute("type") || "text").toLowerCase();
+                    if (["hidden", "password", "file", "submit", "button", "radio", "checkbox"].includes(type)) {
+                      return false;
+                    }
+                    if (el.tagName === "SELECT") return false;
+                    const owner = el.tagName === "TEXTAREA" ? window.HTMLTextAreaElement : window.HTMLInputElement;
+                    const descriptor = Object.getOwnPropertyDescriptor(owner.prototype, "value");
+                    if (descriptor && descriptor.set) descriptor.set.call(el, "");
+                    else el.value = "";
+                    el.dispatchEvent(new Event("input", { bubbles: true }));
+                    el.dispatchEvent(new Event("change", { bubbles: true }));
+                    return String(el.value || "").trim() === "";
+                }""",
+                identity,
+            ))
+        except Exception:
+            return False
+
+    def _write_control_value(self, page, info, value, profile_key=""):
+        """Write one safe value by exact id (preferred) after gateway allow.
+
+        Never OTP/CAPTCHA. When an id is given, only that element is written —
+        no silent fallback onto an unrelated name= match (that caused pincode
+        bleed into mobile/relation boxes on Sarathi).
+        """
+        if page is None or not isinstance(info, dict):
+            return False
+        from app.fill_semantics import accept_fill_value, readback_matches
+
+        ok, _reason = accept_fill_value(profile_key, value, info)
+        if not ok:
+            return False
+        blob = " ".join(
+            str(info.get(key) or "")
+            for key in ("id", "name", "label", "placeholder", "aria_label", "type")
+        ).casefold()
+        if any(word in blob for word in ("otp", "captcha", "password", "passcode", "payment")):
+            return False
+        if self._blob_rejects_profile_key(blob, profile_key):
+            return False
+        kind = str(info.get("kind") or "input").lower()
+        control_type = str(info.get("type") or "text").lower()
+        target = (
+            str(info.get("label") or "").strip()
+            or str(info.get("placeholder") or "").strip()
+            or str(info.get("id") or "").strip()
+            or str(info.get("name") or "").strip()
+            or "field"
+        )
+        if control_type in {"radio", "checkbox"} or kind == "select":
+            action = "select" if kind == "select" else "check"
+            allowed, _reason, _ = self._gateway_authorize(page, action, target, info)
+            if not allowed:
+                return False
+            if kind == "select":
+                # Prefer exact-id select. Global _commit_select can hit the wrong
+                # dropdown on multi-select Sarathi pages (RTO vs district).
+                if str(info.get("id") or "").strip():
+                    return self._select_by_identity(page, info, value)
+                return bool(self._commit_select(page, _district_needles(value), navigate=False))
+            gender_blob = " ".join(
+                str(info.get(key) or "") for key in ("id", "name", "label")
+            ).casefold()
+            if (
+                "gender" in gender_blob
+                or gender_blob.strip() in {"sex"}
+                or (
+                    control_type == "radio"
+                    and any(word in gender_blob for word in ("gender", "sex", "male", "female"))
+                )
+            ):
+                if self._check_gender_radio(page, value, info):
+                    return True
+            return bool(
+                self._check_containing(page, value)
+                or self._check_containing(page, target)
+            )
+        allowed, _reason, _ = self._gateway_authorize(page, "type", target, info)
+        if not allowed:
+            return False
+        max_len = str(info.get("maxlength") or "").strip()
+        if max_len.isdigit() and int(max_len) > 0 and len(str(value)) > int(max_len):
+            # Leave character-cell groups to _type_labeled.
+            return False
+        identity = str(info.get("id") or "").strip()
+        name = str(info.get("name") or "").strip()
+        # Exact-id writes: do not fall back to a loose name= query that can hit
+        # the first unrelated input on crowded government forms.
+        exact_id_only = bool(identity)
+        try:
+            wrote = bool(page.evaluate(
+                """([id, name, next, exactId, profileKey]) => {
+                    let el = null;
+                    if (id) el = document.getElementById(id);
+                    if (!el && !exactId && name) {
+                      const safe = String(name).replace(/\\\\/g, "\\\\\\\\").replace(/"/g, '\\\\"');
+                      const nodes = Array.from(document.querySelectorAll('[name="' + safe + '"]'));
+                      el = nodes.find((node) => {
+                        const type = (node.getAttribute("type") || "text").toLowerCase();
+                        return !["hidden", "password", "file", "submit", "button", "radio", "checkbox"].includes(type);
+                      }) || null;
+                    }
+                    if (!el) return false;
+                    if (exactId && id && el.id !== id) return false;
+                    const type = (el.getAttribute("type") || "text").toLowerCase();
+                    if (["hidden", "password", "file", "submit", "button", "radio", "checkbox"].includes(type)) {
+                      return false;
+                    }
+                    const blob = [el.id, el.name, el.getAttribute("placeholder"), el.getAttribute("aria-label")]
+                      .join(" ").toLowerCase();
+                    if (/otp|captcha|password|passcode|payment/.test(blob)) return false;
+                    const key = String(profileKey || "").toLowerCase();
+                    if (key === "pincode") {
+                      if (!/(pin|zip|postal)/.test(blob)) return false;
+                      if (/(mobile|phone|email|fname|lname|mname|swdm|relation|gender|birth|age)/.test(blob)) return false;
+                    }
+                    if (key === "mobile") {
+                      if (!/(mobile|phone)/.test(blob)) return false;
+                      if (/(pin|zip|otp|captcha|email)/.test(blob)) return false;
+                    }
+                    if ((key === "father_name" || key === "name") && /(pin|mobile|phone|email|otp)/.test(blob)) {
+                      return false;
+                    }
+                    const maxAttr = el.getAttribute("maxlength");
+                    if (maxAttr && /^\\d+$/.test(maxAttr) && String(next).length > Number(maxAttr)) {
+                      return false;
+                    }
+                    if (el.readOnly) {
+                      el.readOnly = false;
+                      el.removeAttribute("readonly");
+                    }
+                    if (el.disabled) {
+                      el.disabled = false;
+                      el.removeAttribute("disabled");
+                    }
+                    // Combobox / list autocomplete: only commit when exactly one
+                    // option matches. Duplicate labels stay empty (uncertain).
+                    const fold = (text) => String(text || "").replace(/\\s+/g, " ").trim().toLowerCase();
+                    const combo = (el.getAttribute("role") || "").toLowerCase() === "combobox"
+                      || ["list", "both"].includes((el.getAttribute("aria-autocomplete") || "").toLowerCase());
+                    if (combo) {
+                      const want = fold(next);
+                      let optionRoot = document;
+                      const controlsId = el.getAttribute("aria-controls");
+                      if (controlsId) {
+                        const list = document.getElementById(controlsId);
+                        if (list) optionRoot = list;
+                      }
+                      const options = Array.from(optionRoot.querySelectorAll("[role=option]"));
+                      const exact = options.filter((option) => {
+                        const text = fold(option.textContent);
+                        return text === want && !text.startsWith("select ") && !text.startsWith("choose ");
+                      });
+                      if (exact.length !== 1) return false;
+                      el.focus();
+                      const ownerCombo = window.HTMLInputElement;
+                      const descCombo = Object.getOwnPropertyDescriptor(ownerCombo.prototype, "value");
+                      if (descCombo && descCombo.set) descCombo.set.call(el, String(next));
+                      else el.value = String(next);
+                      el.dispatchEvent(new Event("input", { bubbles: true }));
+                      el.dispatchEvent(new Event("change", { bubbles: true }));
+                      exact[0].click();
+                      return fold(el.value) === want;
+                    }
+                    el.focus();
+                    const owner = el.tagName === "TEXTAREA" ? window.HTMLTextAreaElement : window.HTMLInputElement;
+                    const descriptor = Object.getOwnPropertyDescriptor(owner.prototype, "value");
+                    if (descriptor && descriptor.set) descriptor.set.call(el, String(next));
+                    else el.value = String(next);
+                    el.dispatchEvent(new Event("input", { bubbles: true }));
+                    el.dispatchEvent(new Event("change", { bubbles: true }));
+                    el.dispatchEvent(new Event("blur", { bubbles: true }));
+                    return String(el.value || "").trim() === String(next).trim()
+                      || String(el.value || "").trim().length > 0;
+                }""",
+                [identity, name, str(value), exact_id_only, str(profile_key or "")],
+            ))
+        except Exception:
+            return False
+        if not wrote:
+            return False
+        # Mandatory readback: wrong semantic in the DOM is not success.
+        observed = self._read_control_value(page, info)
+        matched, _why = readback_matches(profile_key, value, observed, info)
+        if not matched:
+            self._clear_control_value(page, info)
+            self._skip(
+                str(info.get("id") or info.get("name") or target),
+                f"semantic_readback:{_why}",
+            )
+            return False
+        return True
+
+    def _fill_safe_profile_fields(self, page, profile=None, documents=None):
+        """Type safe profile values onto matching fields (name, mobile, email, …).
+
+        OTP, CAPTCHA, password, and payment boxes stay blocked by the gateway.
+        Prefers id/name writes so portal fields like fname/lname still fill when
+        visible labels are missing.
+        """
+        if page is None or self._actor != "ai" or self._handoff_required:
+            return False
+        profile = profile if isinstance(profile, dict) else {}
+        applied = False
+        mobile = str(profile.get("mobile") or "").strip()
+        if mobile:
+            for label in ("Mobile Number", "Mobile No", "Mobile", "Phone Number", "Phone"):
+                if self._type_labeled(page, label, mobile):
+                    applied = True
+                    break
+            if not applied:
+                applied = self._type_mobile_control(page, mobile) or applied
+
+        # After OTP/eKYC, learner walks still need name/address/email without a model.
+        from app.field_understanding import understand_field
+        from app.form_workflow import _document_disagreement, fields_from_controls, reading_field
+        from app.profile_parts import written_value
+
+        brief = self._page_brief(page)
+        # Same shaped fields as observe/plan — row/group captions become labels.
+        shaped = fields_from_controls(brief.get("controls") or [])
+        by_id = {
+            str(item.get("id") or ""): item
+            for item in (brief.get("controls") or [])
+            if isinstance(item, dict) and item.get("id")
+        }
+        for field in shaped:
+            box = reading_field(field)
+            decision = understand_field(box, profile=profile, documents=documents)
+            key = str(decision.get("profile_key") or "").strip()
+            if not key or decision.get("ambiguous"):
+                continue
+            if key in {"otp", "captcha", "password", "payment", "contact_preference"}:
+                continue
+            if documents and _document_disagreement(key, profile, documents):
+                continue
+            control = dict(by_id.get(str(box.get("id") or "")) or {})
+            for attr in ("id", "name", "label", "placeholder", "aria_label", "type", "kind", "maxlength"):
+                if not control.get(attr) and box.get(attr):
+                    control[attr] = box.get(attr)
+            if not control.get("kind"):
+                control_type = str(control.get("type") or box.get("type") or "text").lower()
+                if control_type == "select" or str(box.get("kind") or "").lower() == "select":
+                    control["kind"] = "select"
+                else:
+                    control["kind"] = "input"
+            value = written_value(key, profile.get(key), box)
+            if not value:
+                continue
+            from app.fill_semantics import accept_fill_value
+
+            allowed_sem, _sem_reason = accept_fill_value(key, value, control or box)
+            if not allowed_sem:
+                self._skip(
+                    str(control.get("id") or box.get("id") or key),
+                    f"semantic_reject:{_sem_reason}",
+                )
+                continue
+            # maxlength=1 groups are written by label/character path, not id dump.
+            max_len = str(control.get("maxlength") or box.get("maxlength") or "").strip()
+            if max_len.isdigit() and int(max_len) > 0 and len(str(value)) > int(max_len):
+                target = (
+                    str(control.get("label") or "").strip()
+                    or str(box.get("label") or "").strip()
+                    or str(box.get("aria_label") or "").strip()
+                    or str(box.get("placeholder") or "").strip()
+                )
+                if target and self._type_labeled(page, target, value):
+                    applied = True
+                    self._mark_satisfied(target)
+                continue
+            if self._write_control_value(page, control, value, profile_key=key):
+                applied = True
+                target = (
+                    str(control.get("id") or "").strip()
+                    or str(control.get("name") or "").strip()
+                    or key
+                )
+                self._mark_satisfied(target)
+                continue
+            # Fallback to label typing when id write is unavailable.
+            target = (
+                str(control.get("label") or "").strip()
+                or str(box.get("label") or "").strip()
+                or str(box.get("placeholder") or "").strip()
+                or str(box.get("id") or "").strip()
+                or str(box.get("name") or "").strip()
+            )
+            if not target:
+                continue
+            # Never type a pincode via a vague label — that re-opens bleed risk.
+            if key == "pincode" and "pin" not in target.casefold() and "zip" not in target.casefold():
+                continue
+            if key == "mobile" and "mobile" not in target.casefold() and "phone" not in target.casefold():
+                continue
+            control_type = str(box.get("type") or "").lower()
+            if key == "gender" and control_type in {"radio", "checkbox"}:
+                if self._check_gender_radio(page, value, control):
+                    applied = True
+                    continue
+            if control_type in {"radio", "checkbox"}:
+                if self._check_containing(page, value) or self._check_containing(page, target):
+                    applied = True
+                continue
+            if self._type_labeled(page, target, value):
+                applied = True
+        # Present address same as permanent — tick when the portal exposes it.
+        if self._check_named_checkbox(
+            page, ("presSameAsPerm", "sameAsPerm", "same_as_perm")
+        ) or self._check_containing(page, "same as permanent"):
+            applied = True
+        # Site-scoped last-pass: only when known Indian-LL portal ids exist.
+        # Generic sites rely on label/semantic fill above — never force Sarathi
+        # ids onto unrelated pages.
+        if self._page_has_portal_profile_ids(page) and self._force_sarathi_profile_ids(page, profile):
+            applied = True
+        return applied
+
+    def verify_filled_fields(self, page, expectations):
+        """Read back each expected fill; clear contaminated text boxes on mismatch.
+
+        ``expectations`` is a list of ``{id, profile_key, value}`` (optional
+        name/type/kind/label). Mismatched rows carry reason codes only — never
+        the secret or observed value.
+        """
+        from app.fill_semantics import (
+            is_blocked_autofill_control,
+            readback_matches,
+            verify_mismatch_entry,
+            verify_skip_entry,
+        )
+
+        verified = []
+        mismatched = []
+        skipped = []
+        for item in expectations or []:
+            if not isinstance(item, dict):
+                skipped.append(verify_skip_entry("", "invalid_expectation"))
+                continue
+            field_id = str(item.get("id") or "").strip()
+            profile_key = str(item.get("profile_key") or "").strip()
+            if not field_id:
+                skipped.append(verify_skip_entry("", "missing_id"))
+                continue
+            if not profile_key:
+                skipped.append(verify_skip_entry(field_id, "missing_profile_key"))
+                continue
+            info = {
+                "id": field_id,
+                "name": str(item.get("name") or field_id).strip(),
+                "type": str(item.get("type") or "text").lower() or "text",
+                "kind": str(item.get("kind") or "input").lower() or "input",
+                "label": item.get("label") or "",
+                "placeholder": item.get("placeholder") or "",
+                "aria_label": item.get("aria_label") or "",
+            }
+            if is_blocked_autofill_control(info) or is_blocked_autofill_control(item):
+                skipped.append(verify_skip_entry(field_id, "blocked_control"))
+                continue
+            observed = self._read_control_value(page, info)
+            matched, reason = readback_matches(profile_key, item.get("value"), observed, info)
+            if matched:
+                verified.append(field_id)
+                continue
+            control_type = str(info.get("type") or "text").lower()
+            kind = str(info.get("kind") or "input").lower()
+            if kind != "select" and control_type not in {
+                "radio", "checkbox", "hidden", "password", "file", "submit", "button",
+            }:
+                self._clear_control_value(page, info)
+            entry = verify_mismatch_entry(field_id, reason or "readback_mismatch")
+            mismatched.append(entry)
+            self._skip(field_id, f"verify_readback:{entry['reason']}")
+        return {"verified": verified, "mismatched": mismatched, "skipped": skipped}
+
+    def _expectations_from_safe_fill(self, page, profile, documents=None):
+        """Build verify expectations from satisfied controls, else re-walk shaped fields."""
+        from app.field_understanding import understand_field
+        from app.fill_semantics import accept_fill_value, is_blocked_autofill_control
+        from app.form_workflow import _document_disagreement, fields_from_controls, reading_field
+        from app.profile_parts import written_value
+
+        profile = profile if isinstance(profile, dict) else {}
+        brief = self._page_brief(page)
+        shaped = fields_from_controls(brief.get("controls") or [])
+        by_id = {
+            str(item.get("id") or ""): item
+            for item in (brief.get("controls") or [])
+            if isinstance(item, dict) and item.get("id")
+        }
+        satisfied = {
+            str(item).strip()
+            for item in (self.field_report().get("satisfied") or [])
+            if str(item).strip()
+        }
+        expectations = []
+        seen = set()
+        for field in shaped:
+            box = reading_field(field)
+            decision = understand_field(box, profile=profile, documents=documents)
+            key = str(decision.get("profile_key") or "").strip()
+            if not key or decision.get("ambiguous"):
+                continue
+            if key in {"otp", "captcha", "password", "payment", "contact_preference"}:
+                continue
+            if documents and _document_disagreement(key, profile, documents):
+                continue
+            control = dict(by_id.get(str(box.get("id") or "")) or {})
+            for attr in ("id", "name", "label", "placeholder", "aria_label", "type", "kind", "maxlength"):
+                if not control.get(attr) and box.get(attr):
+                    control[attr] = box.get(attr)
+            if not control.get("kind"):
+                control_type = str(control.get("type") or box.get("type") or "text").lower()
+                if control_type == "select" or str(box.get("kind") or "").lower() == "select":
+                    control["kind"] = "select"
+                else:
+                    control["kind"] = "input"
+            if is_blocked_autofill_control(control or box):
+                continue
+            control_id = str(control.get("id") or box.get("id") or "").strip()
+            control_name = str(control.get("name") or box.get("name") or "").strip()
+            identity = control_id or control_name
+            if not identity:
+                continue
+            if satisfied and (
+                control_id not in satisfied
+                and control_name not in satisfied
+                and key not in satisfied
+            ):
+                continue
+            value = written_value(key, profile.get(key), box)
+            if not value:
+                continue
+            allowed, _reason = accept_fill_value(key, value, control or box)
+            if not allowed:
+                continue
+            if identity in seen:
+                continue
+            seen.add(identity)
+            expectations.append({
+                "id": identity,
+                "name": control_name or identity,
+                "profile_key": key,
+                "value": value,
+                "type": str(control.get("type") or box.get("type") or "text"),
+                "kind": str(control.get("kind") or "input"),
+                "label": control.get("label") or box.get("label") or "",
+                "placeholder": control.get("placeholder") or box.get("placeholder") or "",
+                "aria_label": control.get("aria_label") or box.get("aria_label") or "",
+            })
+        return expectations
+
+    def fill_and_verify_safe_fields(self, page, profile, documents=None):
+        """Fill safe profile fields, then mandatory readback with mismatch clearing.
+
+        OTP/CAPTCHA/password stay blocked by the existing write gateway and are
+        skipped during verify. Returns counts plus handoff state — mismatch rows
+        never echo secret values. Successful readbacks may update site-scoped
+        verified knowledge for THIS host only.
+        """
+        filled_attempted = bool(
+            self._fill_safe_profile_fields(page, profile, documents=documents)
+        )
+        expectations = self._expectations_from_safe_fill(
+            page, profile, documents=documents
+        )
+        verify = self.verify_filled_fields(page, expectations)
+        self._remember_verified_site_mappings(page, expectations, verify)
+        return {
+            "filled_attempted": filled_attempted,
+            "verified_count": len(verify.get("verified") or []),
+            "mismatched_count": len(verify.get("mismatched") or []),
+            "handoff": bool(self._handoff_required),
+            "verified": list(verify.get("verified") or []),
+            "mismatched": list(verify.get("mismatched") or []),
+            "skipped": list(verify.get("skipped") or []),
+        }
+
+    def _remember_verified_site_mappings(self, page, expectations, verify):
+        """Persist site-scoped profile_key hints after successful readback only."""
+        try:
+            from app.site_knowledge import field_fingerprint, remember, site_key_from_url
+        except Exception:
+            return
+        url = ""
+        try:
+            url = str(getattr(page, "url", "") or "")
+        except Exception:
+            url = ""
+        site = site_key_from_url(url)
+        if not site:
+            return
+        verified_ids = {
+            str(item).strip()
+            for item in (verify.get("verified") or [])
+            if str(item).strip()
+        }
+        if not verified_ids:
+            return
+        for item in expectations or []:
+            if not isinstance(item, dict):
+                continue
+            field_id = str(item.get("id") or "").strip()
+            profile_key = str(item.get("profile_key") or "").strip()
+            if not field_id or field_id not in verified_ids or not profile_key:
+                continue
+            remember(
+                site,
+                field_fingerprint(item),
+                profile_key,
+                readback_ok=True,
+                confidence="high",
+            )
+
+    def _page_has_portal_profile_ids(self, page):
+        """True when the DOM exposes known Indian-LL portal control ids."""
+        if page is None:
+            return False
+        try:
+            return bool(page.evaluate(
+                """() => {
+                    const ids = [
+                        "fname", "lname", "mname", "swdfName", "swdlName", "swdmName",
+                        "presPinCode", "presState", "presDistrict", "licenceFromRTO",
+                        "licenceFromState", "dateOfBirth", "eduQual", "newFullName"
+                    ];
+                    return ids.some((id) => document.getElementById(id));
+                }"""
+            ))
+        except Exception:
+            return False
+
+    def _force_sarathi_profile_ids(self, page, profile):
+        """Last-pass exact-id writes for known Indian LL portal control ids.
+
+        Only touches getElementById targets. Never uses bare name=pincode fallbacks.
+        Never maps applicant name onto relation boxes, district onto RTO, or
+        incomplete pins. State → district cascade waits for options to load.
+        Callers must gate with ``_page_has_portal_profile_ids`` so generic sites
+        are not delayed by portal-only waits.
+        """
+        if page is None or not isinstance(profile, dict):
+            return False
+        from app.fill_semantics import accept_fill_value
+        from app.profile_parts import age_years, format_dob, mobile_digits, name_parts, written_value
+
+        applied = False
+        state = str(profile.get("state") or "").strip()
+        district = str(profile.get("district") or "").strip()
+        father = str(profile.get("father_name") or "").strip()
+        applicant = str(profile.get("name") or "").strip()
+        pin = str(profile.get("pincode") or "").strip()
+        mobile = mobile_digits(profile.get("mobile") or "")
+        address = str(profile.get("address") or "").strip()
+        dob = str(profile.get("dob") or "").strip()
+        gender = str(profile.get("gender") or "").strip()
+
+        def write_id(element_id, value, key):
+            if not element_id or not value:
+                return False
+            info = {"id": element_id, "name": element_id, "kind": "input", "type": "text"}
+            ok, _ = accept_fill_value(key, value, info)
+            if not ok:
+                return False
+            return self._write_control_value(page, info, value, profile_key=key)
+
+        def select_id(element_id, value, key=""):
+            if not element_id or not value:
+                return False
+            info = {"id": element_id, "name": element_id, "kind": "select", "type": "select"}
+            if key:
+                ok, _ = accept_fill_value(key, value, info)
+                if not ok:
+                    return False
+            return self._select_by_identity(page, info, value)
+
+        # Clear contaminated header/address pins that hold letters (e.g. surname).
+        for pin_id in ("pincode", "pinCode", "presPinCode", "permPinCode", "applPinCode"):
+            observed = self._read_control_value(
+                page, {"id": pin_id, "name": pin_id, "kind": "input", "type": "text"}
+            )
+            if observed and not re.fullmatch(r"\d{6}", observed.strip()):
+                self._clear_control_value(page, {"id": pin_id})
+
+        # Applicant name pieces only — never dump the full name into fname.
+        if applicant:
+            parts = name_parts(applicant)
+            first = parts.get("first") or ""
+            last = parts.get("last") or ""
+            middle = parts.get("middle") or ""
+            full = parts.get("full") or applicant
+            if first and " " not in first and write_id("fname", first, "name"):
+                applied = True
+            if middle and " " not in middle and write_id("mname", middle, "name"):
+                applied = True
+            if last and " " not in last and write_id("lname", last, "name"):
+                applied = True
+            if full and write_id("newFullName", full, "name"):
+                applied = True
+
+        # Father/relation: only father_name. Never copy applicant pieces.
+        if father and father.casefold() != applicant.casefold():
+            for needle in ("Father", "S/O", "Son of", "Father's Name"):
+                if select_id("relationType", needle, "father_name"):
+                    applied = True
+                    break
+            fparts = name_parts(father)
+            for rid, piece in (
+                ("swdfName", fparts.get("first")),
+                ("swdlName", fparts.get("last")),
+                ("swdmMname", fparts.get("middle")),
+                ("swdMfName", fparts.get("first")),
+                ("swdMlName", fparts.get("last")),
+            ):
+                if piece and " " not in piece and write_id(rid, piece, "father_name"):
+                    applied = True
+            if write_id("swdmName", father, "father_name"):
+                applied = True
+        elif father and father.casefold() == applicant.casefold():
+            # Unverified identical strings — leave relation name boxes alone.
+            pass
+
+        if mobile and len(mobile) >= 10:
+            for mid in (
+                "mobileNumber", "applMobileNo", "mobileNo", "altMobileNumber",
+                "cmobile", "emgmobile", "emergencyMobile", "applMobNo",
+            ):
+                if write_id(mid, mobile, "mobile"):
+                    applied = True
+
+        # State → District dependency. Never fill RTO/qualification here.
+        for state_id in ("licenceFromState", "permState", "presState"):
+            if state and select_id(state_id, state, "state"):
+                applied = True
+        try:
+            page.wait_for_timeout(700)
+        except Exception:
+            pass
+        for dist_id in ("presDistrict", "permDistrict"):
+            if district and select_id(dist_id, district, "district"):
+                applied = True
+        # Sub-district / village: only when an option text clearly matches
+        # a saved district/address token — otherwise leave Select.
+        if district:
+            for sub_id in ("presSubDistrict", "permSubDistrict"):
+                if select_id(sub_id, district, "district"):
+                    applied = True
+
+        pin_digits = re.sub(r"\D", "", pin)
+        if len(pin_digits) == 6:
+            for pin_id in ("presPinCode", "permPinCode", "pincode", "pinCode"):
+                if write_id(pin_id, pin_digits, "pincode"):
+                    applied = True
+
+        if address:
+            house = written_value("address", address, {"id": "presHouseNo"})
+            street = written_value("address", address, {"id": "presStreet"})
+            for hid, val in (
+                ("presHouseNo", house),
+                ("permHouseNo", house),
+                ("presStreet", street),
+                ("permStreet", street),
+                ("presLocation", address),
+                ("permLocation", address),
+            ):
+                if val and write_id(hid, val, "address"):
+                    applied = True
+        if district and write_id("placeOfBirth", district, "district"):
+            applied = True
+
+        if dob:
+            dob_text = format_dob(dob, {"id": "dateOfBirth", "type": "text"})
+            if dob_text and write_id("dateOfBirth", dob_text, "dob"):
+                applied = True
+            years = age_years(dob)
+            if years and write_id("age", years, "dob"):
+                applied = True
+        if gender and self._check_gender_radio(page, gender, {"id": "gender1", "name": "gender"}):
+            applied = True
+        return applied
+
+    def _check_named_checkbox(self, page, identities):
+        """Tick a visible checkbox/radio by id or name when gateway allows."""
+        if page is None:
+            return False
+        for identity in identities or ():
+            try:
+                info = page.evaluate(
+                    """(identity) => {
+                        const el = document.getElementById(identity)
+                            || document.querySelector('[name="'+identity+'"]');
+                        if (!el) return null;
+                        const type = (el.getAttribute("type") || "").toLowerCase();
+                        if (type !== "checkbox" && type !== "radio") return null;
+                        const style = getComputedStyle(el);
+                        if (style.display === "none" || style.visibility === "hidden") return null;
+                        if (el.checked) return {already: true};
+                        const form = el.form;
+                        return {
+                            kind: "input",
+                            type,
+                            label: el.getAttribute("aria-label") || el.name || el.id || identity,
+                            name: el.name || "",
+                            id: el.id || "",
+                            row: "",
+                            form_method: form ? (form.getAttribute("method") || "get").toLowerCase() : "",
+                            form_action: form ? (form.getAttribute("action") || "") : "",
+                        };
+                    }""",
+                    str(identity),
+                )
+            except Exception:
+                continue
+            if not isinstance(info, dict):
+                continue
+            if info.get("already"):
+                return True
+            allowed, _reason, _ = self._gateway_authorize(
+                page, "check", info.get("label") or identity, info
+            )
+            if not allowed:
+                continue
+            try:
+                clicked = bool(page.evaluate(
+                    """(identity) => {
+                        const el = document.getElementById(identity)
+                            || document.querySelector('[name="'+identity+'"]');
+                        if (!el) return false;
+                        el.click();
+                        return !!el.checked;
+                    }""",
+                    str(identity),
+                ))
+            except Exception:
+                clicked = False
+            if clicked:
+                return True
+        return False
+
+    def prepare_ai_fill(self, page=None):
+        """Clear yellow-bar handoff so safe profile fill can run on this page.
+
+        Does not type OTP/CAPTCHA/password and does not submit payment/final.
+        """
+        page = page if page is not None else self._live_page()
+        if page is None:
+            return False
+        return bool(self._finish_clear_resume(page))
+
+    def _type_mobile_control(self, page, mobile):
+        """Fill a mobile/phone input by common name/id when labels differ.
+
+        Some portals keep the box in the DOM with a zero-size rect until a
+        radio expands the section; display:none still means unavailable.
+        """
+        info = None
+        try:
+            info = page.evaluate(
+                """() => {
+                    const usable = (el) => {
+                        const s = getComputedStyle(el);
+                        if (s.display === "none" || s.visibility === "hidden") return false;
+                        const type = (el.getAttribute("type") || "text").toLowerCase();
+                        return !["hidden", "password", "file", "submit", "button", "radio", "checkbox"].includes(type);
+                    };
+                    const nodes = Array.from(document.querySelectorAll("input, textarea")).filter(usable);
+                    // Skip maxlength=1 character cells — those are filled as a group.
+                    const el = nodes.find((node) => {
+                        const max = node.getAttribute("maxlength");
+                        if (max === "1") return false;
+                        const blob = [node.name, node.id, node.getAttribute("placeholder"), node.getAttribute("aria-label")].join(" ").toLowerCase();
+                        if (/otp|captcha|password|passcode/.test(blob)) return false;
+                        return /mobile|phone|mobileno|mobile_no|mobilenumber/.test(blob);
+                    });
+                    if (!el) return null;
+                    const form = el.form;
+                    return {
+                        kind: "input",
+                        type: (el.getAttribute("type") || "text").toLowerCase(),
+                        label: el.getAttribute("aria-label") || el.placeholder || el.name || el.id || "Mobile Number",
+                        name: el.name || "",
+                        id: el.id || "",
+                        placeholder: el.getAttribute("placeholder") || "",
+                        aria_label: el.getAttribute("aria-label") || "",
+                        maxlength: el.getAttribute("maxlength") || "",
+                        row: "",
+                        form_method: form ? (form.getAttribute("method") || "get").toLowerCase() : "",
+                        form_action: form ? (form.getAttribute("action") || "") : "",
+                    };
+                }"""
+            )
+        except Exception:
+            return False
+        if not isinstance(info, dict):
+            return False
+        max_len = str(info.get("maxlength") or "").strip()
+        if max_len.isdigit() and int(max_len) > 0 and len(str(mobile)) > int(max_len):
+            return False
+        allowed, _reason, _ = self._gateway_authorize(page, "type", info.get("label") or "Mobile Number", info)
+        if not allowed:
+            return False
+        try:
+            return bool(page.evaluate(
+                """([id, name, value]) => {
+                    let el = id ? document.getElementById(id) : null;
+                    if (!el && name) el = document.querySelector(`[name="${name}"]`);
+                    if (!el) return false;
+                    const max = el.getAttribute("maxlength");
+                    if (max === "1") return false;
+                    if (max && /^\\d+$/.test(max) && String(value).length > Number(max)) return false;
+                    const owner = el.tagName === "TEXTAREA" ? window.HTMLTextAreaElement : window.HTMLInputElement;
+                    const descriptor = Object.getOwnPropertyDescriptor(owner.prototype, "value");
+                    if (descriptor && descriptor.set) descriptor.set.call(el, String(value));
+                    else el.value = String(value);
+                    el.dispatchEvent(new Event("input", { bubbles: true }));
+                    el.dispatchEvent(new Event("change", { bubbles: true }));
+                    return true;
+                }""",
+                [str(info.get("id") or ""), str(info.get("name") or ""), str(mobile)],
+            ))
+        except Exception:
+            return False
+
+    def _try_safe_progression(self, page):
+        """Click Continue/Next/allowed intermediate Submit when the gateway permits."""
+        page = self._live_page() if page is not None else None
+        if page is None or self._actor != "ai" or self._handoff_required:
+            return False
+        before_url = page.url or ""
+        before_sig = self._control_signature(page)
+        for name in ("Continue", "Next", "Submit"):
+            if self._handoff_required or self._submission_blocked:
+                return False
+            page = self._live_page()
+            if page is None:
+                return False
+            if not self._click_named(page, name):
+                continue
+            self._wait_page(page)
+            page = self._live_page()
+            if page is None:
+                return True
+            if (page.url or "") != before_url or self._control_signature(page) != before_sig:
+                return True
+            return True
+        return False
+
+    def apply_learner_choices(self, choice):
+        """Apply saved answers and safe progression on any open form.
+
+        Uses only generic helpers. OTP, CAPTCHA, and final payment stay with the user.
         """
         if not isinstance(choice, dict):
             raise ValueError("learner choice must be a dictionary")
         page = self._live_page()
         if page is None:
             raise RuntimeError("no local page is open")
-        state = str(choice.get("state") or "")
-        district = str(choice.get("district") or "")
-        vehicle = str(choice.get("vehicle") or "")
-        auth = str(choice.get("auth") or "")
+        if self._actor != "ai" or self._handoff_required:
+            return page.content()
         seen = set()
         repeats = 0
         for _ in range(8):
             page = self._live_page()
+            if self._submission_blocked or self._handoff_required:
+                if self._submission_blocked:
+                    self._show_handoff(page, "network_action_blocked")
+                break
             marker = (page.url or "") + "\n" + self._page_text(page)[:500]
             if marker in seen:
                 repeats += 1
@@ -772,101 +3970,288 @@ class BrowserSession:
             else:
                 repeats = 0
             seen.add(marker)
-            text = self._page_text(page)
-            lowered = text.lower()
-            self._fill_saved_choices(page, state, district, vehicle)
-            if "name of the applicant" in lowered or "ekycotpauth" in (page.url or "").lower():
-                break
-            if "contactless licence services" in lowered:
-                self._dismiss_contactless(page)
-                if self._click_exact_link(page, "Apply for Learner Licence"):
-                    self._wait_page(page)
+            brief = self._page_brief(page)
+            if brief.get("dialog"):
+                self._remove_top_dialog(page)
                 continue
-            if self._asks_for_otp_or_captcha(page):
+            self._apply_saved_answers(page, choice)
+            page = self._live_page()
+            brief = self._page_brief(page)
+            if brief.get("protected") or self._asks_for_otp_or_captcha(page) or brief.get("otp"):
+                self._apply_saved_answers(page, choice)
+                page = self._live_page()
+                self._show_handoff(
+                    page,
+                    brief.get("protected_reason") or "user_handoff_protected_page",
+                )
                 break
-            if "instructions for application submission" in lowered:
-                if self._click_named(page, "Continue") or self._click_named(page, "Next"):
-                    self._wait_page(page)
-                    continue
-            if "applicant does not hold" in lowered:
-                self._check_containing(page, "Applicant does not hold any Driving")
-                try:
-                    page.evaluate(
-                        """() => {
-                            const select = Array.from(document.querySelectorAll("select")).find((item) => {
-                                const around = ((item.closest("tr, div, td") || item.parentElement || {}).innerText) || "";
-                                return around.toLowerCase().includes("category");
-                            });
-                            if (!select) return false;
-                            const option = Array.from(select.options).find((item) => item.text.trim().toLowerCase() === "general");
-                            if (!option) return false;
-                            select.value = option.value;
-                            select.dispatchEvent(new Event("change", { bubbles: true }));
-                            return true;
-                        }"""
-                    )
-                except Exception:
-                    pass
-                if self._click_named(page, "Submit") or self._click_named(page, "Continue"):
-                    self._wait_page(page)
-                    continue
-            if "submit via aadhaar" in lowered or "sarathi mobile" in lowered:
-                needle = "Sarathi Mobile" if auth == "sarathi" else "Aadhaar Authentication"
-                self._check_containing(page, needle)
-                if self._click_named(page, "Submit") or self._click_named(page, "Continue"):
-                    self._wait_page(page)
-                    continue
-            moved = False
-            if "stateselection" in (page.url or "").lower():
-                if self._commit_select(page, [state], navigate=True) == "set":
-                    continue
-                try:
-                    link = page.get_by_role("link", name=state, exact=True)
-                    if link.count():
-                        link.first.click(timeout=5000)
-                        self._wait_page(page)
-                        moved = True
-                except Exception:
-                    pass
-            if not moved:
-                try:
-                    link = page.get_by_role("link", name="Apply for Learner Licence")
-                    if link.count():
-                        link.first.click(timeout=5000)
-                        self._wait_page(page)
-                        moved = True
-                except Exception:
-                    pass
-            if not moved and (
-                self._click_named(page, "Continue") or self._click_named(page, "Next")
-            ):
-                self._wait_page(page)
-                moved = True
-            if not moved:
+            if not self._try_safe_progression(page):
                 break
         page = self._live_page()
-        self._fill_saved_choices(page, state, district, vehicle)
+        self._apply_saved_answers(page, choice)
+        if self._submission_blocked:
+            self._show_handoff(page, "network_action_blocked")
         self.url = page.url
-        return page.content()
+        return self._content(page)
 
     def read_current(self):
         if self._page is None:
             raise RuntimeError("no local page is open")
-        return self._live_page().content()
+        page = self._live_page()
+        try:
+            if page.evaluate("window.__fbSafetyStop || ''") and not self._handoff_required:
+                self._show_handoff(page, "form_submit_blocked")
+        except Exception:
+            pass
+        self._reset_report()
+        return self._content(page)
+
+    def _read_attachment_choice(self, page):
+        try:
+            choice = page.evaluate("() => window.__fbAttachmentChoice || null")
+        except Exception:
+            return None
+        return choice if isinstance(choice, dict) else None
+
+    def _clear_attachment_choice(self, page):
+        try:
+            page.evaluate("() => { window.__fbAttachmentChoice = null }")
+        except Exception:
+            pass
+
+    def _choice_matches(self, choice, decision, field, profile_id, url):
+        if not isinstance(choice, dict):
+            return False
+        field_id = str(field.get("id") or field.get("name") or "")
+        try:
+            chosen_profile = int(choice.get("profile_id"))
+            chosen_document = int(choice.get("document_id"))
+        except (TypeError, ValueError):
+            return False
+        return (
+            chosen_profile == profile_id
+            and chosen_document == decision.get("document_id")
+            and str(choice.get("field_id") or "") == field_id
+            and str(choice.get("url") or "") == str(url or "")
+        )
+
+    def _show_attachment_consent(self, page, offer):
+        try:
+            page.evaluate(
+                """(offer) => {
+                    let box = document.getElementById("formbharat-attachment-consent");
+                    if (!box) {
+                        box = document.createElement("div");
+                        box.id = "formbharat-attachment-consent";
+                        box.style.cssText = "position:fixed;bottom:16px;left:16px;z-index:2147483646;background:#ffffff;color:#111111;padding:12px 14px;border:2px solid #146c43;max-width:380px;font:14px sans-serif;";
+                        document.body.appendChild(box);
+                    }
+                    box.textContent = "";
+                    const note = document.createElement("p");
+                    note.textContent = offer.message;
+                    const button = document.createElement("button");
+                    button.id = "formbharat-attachment-allow";
+                    button.type = "button";
+                    button.textContent = "Allow this document";
+                    button.onclick = () => {
+                        window.__fbAttachmentChoice = {
+                            profile_id: offer.profile_id,
+                            document_id: offer.document_id,
+                            field_id: offer.field_id,
+                            url: offer.url
+                        };
+                    };
+                    box.appendChild(note);
+                    box.appendChild(button);
+                }""",
+                offer,
+            )
+        except Exception:
+            pass
+
+    def _hide_attachment_consent(self, page):
+        try:
+            page.evaluate(
+                """() => {
+                    const box = document.getElementById("formbharat-attachment-consent");
+                    if (box) box.remove();
+                }"""
+            )
+        except Exception:
+            pass
+
+    def _attach_consented_file(self, field, documents, profile_id, session, url):
+        from app.form_attachments import plan_attachments
+
+        if not getattr(self, "_attachment_dir", None):
+            self._attachment_dir = tempfile.mkdtemp(prefix="fb-live-attach-")
+        planned = plan_attachments(
+            [field],
+            documents,
+            self._attachment_dir,
+            profile_id=profile_id,
+            page_url=url,
+            consents=session.attachment_consents,
+        )
+        self.attach_files(planned)
+
+    def _review_live_files(self, page, file_fields, profile_id, session, show=True):
+        """Offer one verified file, then attach only after the page button is pressed."""
+        self._pending_offer = None
+        if not isinstance(profile_id, int) or isinstance(profile_id, bool) or not file_fields:
+            self._hide_attachment_consent(page)
+            return []
+        from app.form_attachments import attachment_question, review_file_field, saved_documents
+
+        documents = saved_documents(profile_id)
+        choice = self._read_attachment_choice(page)
+        url = page.url or ""
+        questions = []
+        shown = False
+        for field in file_fields:
+            decision = review_file_field(field, documents, profile_id)
+            status = decision.get("status")
+            if status in {"ignored", "protected"}:
+                continue
+            consented = (
+                status == "offer"
+                and session.attachment_consent(url, field, decision.get("document_id"), profile_id)
+            )
+            if (
+                status == "offer"
+                and not consented
+                and self._choice_matches(choice, decision, field, profile_id, url)
+            ):
+                session.grant_attachment(url, field, decision.get("document_id"), profile_id)
+                self._clear_attachment_choice(page)
+                consented = True
+            if consented:
+                self._attach_consented_file(field, documents, profile_id, session, url)
+                continue
+            if status == "offer" and not shown:
+                if decision.get("user_reviewed") and not decision.get("document_verified"):
+                    offer_message = (
+                        f'Allow your reviewed document {decision.get("document_id")} '
+                        f'for "{field.get("label") or "this file"}" on this page only? '
+                        "This review is not government or official verification."
+                    )
+                else:
+                    offer_message = (
+                        f'Allow verified document {decision.get("document_id")} '
+                        f'for "{field.get("label") or "this file"}" on this page only?'
+                    )
+                self._pending_offer = {
+                    "message": offer_message,
+                    "profile_id": profile_id,
+                    "document_id": decision.get("document_id"),
+                    "field_id": str(field.get("id") or field.get("name") or ""),
+                    "url": url,
+                }
+                if show:
+                    self._show_attachment_consent(page, self._pending_offer)
+                shown = True
+            question = attachment_question(field, decision)
+            if question:
+                questions.append(question)
+        if not shown:
+            self._hide_attachment_consent(page)
+        return questions
+
+    def _same_page_url(self, left, right):
+        """Compare page URLs loosely enough for trailing-slash / about:blank noise."""
+        a = str(left or "").strip()
+        b = str(right or "").strip()
+        if not a or not b:
+            return False
+        if a == b:
+            return True
+        return a.rstrip("/") == b.rstrip("/")
+
+    def file_input_readback(self, field_id="", field_name=""):
+        """Read the live file input selection. Never returns file bytes."""
+        if self._page is None:
+            return {"count": 0, "name": "", "size": 0}
+        try:
+            info = self._page.evaluate(
+                """([id, name]) => {
+                    const nodes = Array.from(document.querySelectorAll('input[type="file"]'));
+                    const index = nodes.findIndex((node) =>
+                        (id && node.id === id) || (name && node.getAttribute('name') === name)
+                    );
+                    if (index < 0) return {count: 0, name: '', size: 0};
+                    const node = nodes[index];
+                    const file = (node.files && node.files[0]) ? node.files[0] : null;
+                    return {
+                        count: node.files ? node.files.length : 0,
+                        name: file ? String(file.name || '') : '',
+                        size: file ? Number(file.size || 0) : 0
+                    };
+                }""",
+                [str(field_id or ""), str(field_name or "")],
+            )
+        except Exception:
+            return {"count": 0, "name": "", "size": 0}
+        if not isinstance(info, dict):
+            return {"count": 0, "name": "", "size": 0}
+        return {
+            "count": int(info.get("count") or 0),
+            "name": str(info.get("name") or "")[:120],
+            "size": int(info.get("size") or 0),
+        }
 
     def attach_files(self, attachments):
         """Place prepared files on ordinary file inputs.
 
         A capture or crop control is left for the user. This does not
-        click, type a password, or submit.
+        click, type a password, or submit. Status becomes attached only
+        after DOM readback shows a selected file.
         """
         if self._page is None:
             raise RuntimeError("no local page is open")
         if not isinstance(attachments, list):
             raise ValueError("attachments must be a list")
+        # After need_answer / handoff pause, _actor may be human. Consented
+        # vault files may still be placed — never OTP/CAPTCHA/payment/submit.
+        has_consented_ready = any(
+            isinstance(item, dict)
+            and item.get("status") == "ready"
+            and item.get("permission") == "verified_owned_and_consented"
+            for item in attachments
+        )
+        if self._actor != "ai" and not has_consented_ready:
+            return []
+        previous_actor = self._actor
+        if self._actor != "ai" and has_consented_ready:
+            self._actor = "ai"
+        placed = []
+        try:
+            placed = self._attach_files_body(attachments)
+        finally:
+            self._actor = previous_actor
+        return placed
+
+    def _attach_files_body(self, attachments):
         placed = []
         for item in attachments:
             if not isinstance(item, dict) or item.get("status") != "ready":
+                continue
+            current_url = str(getattr(self._page, "url", "") or "")
+            prepared = str(item.get("prepared_dir") or "")
+            target = str(item.get("path") or "")
+            allowed_file = False
+            if (
+                prepared
+                and target
+                and self._same_page_url(item.get("page_url"), current_url)
+            ):
+                try:
+                    Path(target).resolve().relative_to(Path(prepared).resolve())
+                    allowed_file = True
+                except (OSError, ValueError):
+                    allowed_file = False
+            if item.get("permission") != "verified_owned_and_consented" or not allowed_file:
+                item["status"] = "needs_user"
+                item["reason"] = "attachment consent is missing or no longer matches this page"
                 continue
             info = self._page.evaluate(
                 """([id, name]) => {
@@ -878,6 +4263,8 @@ class BrowserSession:
                     const node = nodes[index];
                     return {
                         index: index,
+                        id: node.id || '',
+                        name: node.getAttribute('name') || '',
                         capture: node.getAttribute('capture') || '',
                         type: (node.getAttribute('type') || '').toLowerCase()
                     };
@@ -888,8 +4275,55 @@ class BrowserSession:
                 item["status"] = "needs_user"
                 item["reason"] = "site asks the user to choose this file"
                 continue
-            self._page.locator('input[type="file"]').nth(info["index"]).set_input_files(item["path"])
+            field_key = str(item.get("field") or item.get("name") or item.get("id") or "")
+            control = self._control_info(self._page, field_key)
+            if not control:
+                # File inputs are often unlabeled for text matching; DOM id/name
+                # already located the control above — use that for safety checks.
+                control = {
+                    "kind": "input",
+                    "type": "file",
+                    "id": str(info.get("id") or item.get("id") or ""),
+                    "name": str(info.get("name") or item.get("name") or ""),
+                    "label": field_key,
+                }
+            control["kind"] = "input"
+            control["type"] = "file"
+            # Attach must not be blocked by a stale text-fill plan marker.
+            self._planned_url = None
+            self._planned_marker = None
+            allowed, _reason, _ = self._gateway_authorize(
+                self._page, "attach", field_key or "file", control
+            )
+            if not allowed:
+                item["status"] = "needs_user"
+                item["reason"] = "upload requires user review"
+                continue
+            ok, _reason = ActionGateway.execute(
+                {"action": "attach", "target": field_key or "file"},
+                control,
+                lambda: (self._page.locator('input[type="file"]').nth(info["index"]).set_input_files(item["path"]) or True),
+            )
+            if not ok:
+                item["status"] = "needs_user"
+                item["reason"] = "upload could not be completed safely"
+                self._skip(item.get("field") or "file", "user_handoff_action_failed")
+                continue
+            readback = self.file_input_readback(
+                str(item.get("id") or info.get("id") or ""),
+                str(item.get("name") or info.get("name") or ""),
+            )
+            if int(readback.get("count") or 0) < 1:
+                item["status"] = "needs_user"
+                item["reason"] = "upload readback found no selected file"
+                self._skip(item.get("field") or "file", "user_handoff_readback_mismatch")
+                continue
             item["status"] = "attached"
+            item["readback"] = {
+                "count": readback.get("count"),
+                "name": readback.get("name") or "",
+                "size": readback.get("size") or 0,
+            }
             placed.append(item.get("field"))
         return placed
 
@@ -902,6 +4336,8 @@ class BrowserSession:
             raise RuntimeError("no local page is open")
         if not isinstance(filled, list):
             raise ValueError("filled must be a list")
+        if self._actor != "ai":
+            return
         script = """([field, value, mode]) => {
                     const nodes = Array.from(document.querySelectorAll("input, textarea, select"));
                     const node = nodes.find((item) => item.id === field || item.getAttribute("name") === field);
@@ -925,6 +4361,9 @@ class BrowserSession:
                         }
                         if (!option) return false;
                         node.value = option.value;
+                        node.dispatchEvent(new Event("input", { bubbles: true }));
+                        node.dispatchEvent(new Event("change", { bubbles: true }));
+                        return option.text.trim();
                     } else if (type === "radio") {
                         const radios = Array.from(document.querySelectorAll("input[type=radio]")).filter((item) => item.name === node.name);
                         const picked = radios.find((item) => {
@@ -934,12 +4373,32 @@ class BrowserSession:
                         });
                         if (!picked) return false;
                         picked.click();
+                    } else if (type === "checkbox") {
+                        const label = Array.from(document.querySelectorAll("label")).find((item) => item.htmlFor === node.id);
+                        const text = ((label && label.innerText) || node.value || "").replace(/\\s+/g, " ").trim().toLowerCase();
+                        if (text !== wanted) return false;
+                        node.checked = true;
                     } else {
                         node.value = String(value);
                     }
                     node.dispatchEvent(new Event("input", { bubbles: true }));
                     node.dispatchEvent(new Event("change", { bubbles: true }));
                     return true;
+                }"""
+        observe = """(field) => {
+                    const node=Array.from(document.querySelectorAll("input,textarea,select")).find((n)=>n.id===field||n.getAttribute("name")===field);
+                    if(!node)return null;
+                    if(node.tagName==="SELECT"){const opt=node.options[node.selectedIndex];return opt?opt.text.trim():null;}
+                    if((node.type||"").toLowerCase()==="radio"){
+                        const selected=Array.from(document.querySelectorAll('input[type=radio]')).find((n)=>n.name===node.name&&n.checked);
+                        if(!selected)return null;const label=Array.from(document.querySelectorAll("label")).find((l)=>l.htmlFor===selected.id);
+                        return ((label&&label.innerText)||selected.value||"").replace(/\\s+/g," ").trim();
+                    }
+                    if((node.type||"").toLowerCase()==="checkbox"){
+                        const label=Array.from(document.querySelectorAll("label")).find((l)=>l.htmlFor===node.id);
+                        return node.checked?((label&&label.innerText)||node.value||"").replace(/\\s+/g," ").trim():null;
+                    }
+                    return node.value;
                 }"""
         # Selects can clear a pincode that was written earlier. Write choices first.
         for mode in ("choice", "text"):
@@ -949,7 +4408,35 @@ class BrowserSession:
                 field = str(item.get("field") or "")
                 if not field:
                     continue
-                self._page.evaluate(script, [field, str(item.get("value")), mode])
+                info = self._control_info(self._page, field)
+                is_choice = bool(info and (
+                    info.get("kind") == "select"
+                    or info.get("type") in {"radio", "checkbox"}
+                ))
+                if (mode == "choice") != is_choice:
+                    continue
+                action = "select" if info and info.get("kind") == "select" else ("check" if info and info.get("type") in {"radio", "checkbox"} else "type")
+                expected = str(item.get("value"))
+                try:
+                    current = self._page.evaluate(observe, field)
+                except Exception:
+                    current = None
+                if _same_value(current, expected, fold=is_choice):
+                    self._mark_satisfied(field)
+                    continue
+                allowed, _reason, _ = self._gateway_authorize(self._page, action, field, info)
+                if not allowed:
+                    continue
+                try:
+                    wrote = self._page.evaluate(script, [field, expected, mode])
+                    observed = self._page.evaluate(observe, field) if wrote else None
+                except Exception:
+                    wrote = False
+                if not wrote:
+                    self._skip(field, "user_handoff_ambiguous_control")
+                    continue
+                if not _same_value(observed, wrote if isinstance(wrote, str) else expected):
+                    self._skip(field, "readback_mismatch")
         saved_choice = getattr(self, "_learner_choice", None) or {}
         if saved_choice.get("vehicle"):
             self._choose_vehicle(self._page, str(saved_choice.get("vehicle") or ""))

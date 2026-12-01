@@ -89,26 +89,23 @@ def test_list_vacancies(tmp_path, monkeypatch):
     assert len(items) == 2
     assert items[0]["title"] == "Vacancy Two"
 
+def _signed(monkeypatch, tmp_path, db=None, user_id=21):
+    app = _load_app(monkeypatch, tmp_path, db)
+    from app.testing_access import sign_in_test_client
+    return sign_in_test_client(app.test_client(), user_id)
+
+
 def test_vacancy_api_create_list_and_get(monkeypatch, tmp_path):
-    client = _load_app(monkeypatch, tmp_path).test_client()
-
-    response = client.post(
-        "/api/vacancies",
-        json={
-            "title": "API Test Vacancy",
-            "organization": "Test Organization",
-            "category": "Government",
-            "eligibility": "Graduate",
-            "application_start": "2026-09-01",
-            "application_end": "2026-09-30",
-            "official_link": "https://example.gov.in/api-test"
-        }
+    client = _signed(monkeypatch, tmp_path)
+    vacancy_id = vacancy.create_vacancy(
+        title="API Test Vacancy",
+        organization="Test Organization",
+        category="Government",
+        eligibility="Graduate",
+        application_start="2026-09-01",
+        application_end="2026-09-30",
+        official_link="https://example.gov.in/api-test",
     )
-
-    assert response.status_code == 201
-    data = response.get_json()
-    assert data["success"] is True
-    vacancy_id = data["vacancy"]["id"]
 
     response = client.get("/api/vacancies")
     assert response.status_code == 200
@@ -124,35 +121,18 @@ def test_vacancy_api_create_list_and_get(monkeypatch, tmp_path):
 
 
 def test_vacancy_api_validation_and_not_found(monkeypatch, tmp_path):
-    client = _load_app(monkeypatch, tmp_path).test_client()
-
-    response = client.post(
-        "/api/vacancies",
-        json={"title": "Missing Required Fields"}
-    )
-    assert response.status_code == 400
-    assert response.get_json()["success"] is False
+    client = _signed(monkeypatch, tmp_path)
 
     response = client.get("/api/vacancies/999999999")
     assert response.status_code == 404
     assert response.get_json()["success"] is False
 
-    malformed = client.put(
-        "/api/vacancies/1",
-        data="not-json",
-        content_type="application/json",
-    )
-    assert malformed.status_code == 400
-
-    missing_link = client.post(
+    denied = client.post(
         "/api/vacancies",
-        json={
-            "title": "No Host",
-            "organization": "Org",
-            "official_link": "https://",
-        },
+        json={"title": "Missing Required Fields"},
     )
-    assert missing_link.status_code == 400
+    assert denied.status_code == 403
+    assert vacancy.list_vacancies() == []
 
 
 def test_vacancy_api_update_delete_filter_and_alert(tmp_path, monkeypatch):
@@ -164,30 +144,28 @@ def test_vacancy_api_update_delete_filter_and_alert(tmp_path, monkeypatch):
     vacancy.init_vacancy_db()
     profile.save_profile({"name": "Alert User"}, 1)
 
-    client = _load_app(monkeypatch, tmp_path, db).test_client()
-    created = client.post(
-        "/api/vacancies",
-        json={
-            "title": "API Open",
-            "organization": "Org",
-            "category": "Government",
-            "application_start": "2020-01-01",
-            "application_end": "2099-01-01",
-            "official_link": "https://example.gov.in/api-open",
-            "source_name": "Example Board",
-        },
+    app = _load_app(monkeypatch, tmp_path, db)
+    from app.testing_access import own_test_profiles, sign_in_test_client
+    own_test_profiles(db, (1,), user_id=12)
+    client = sign_in_test_client(app.test_client(), 12)
+    vacancy_id = vacancy.create_vacancy(
+        title="API Open",
+        organization="Org",
+        category="Government",
+        application_start="2020-01-01",
+        application_end="2099-01-01",
+        official_link="https://example.gov.in/api-open",
+        source_name="Example Board",
     )
-    assert created.status_code == 201
-    vacancy_id = created.get_json()["vacancy"]["id"]
-    assert created.get_json()["vacancy"]["source_name"] == "Example Board"
-    assert created.get_json()["vacancy"]["status"] == "open"
+    assert vacancy.get_vacancy(vacancy_id)["source_name"] == "Example Board"
+    assert vacancy.get_vacancy(vacancy_id)["status"] == "open"
 
     updated = client.put(
         f"/api/vacancies/{vacancy_id}",
         json={"eligibility": "Graduate"},
     )
-    assert updated.status_code == 200
-    assert updated.get_json()["vacancy"]["eligibility"] == "Graduate"
+    assert updated.status_code == 403
+    assert vacancy.get_vacancy(vacancy_id)["eligibility"] == ""
 
     listed = client.get("/api/vacancies?category=Government&status=open")
     assert listed.status_code == 200
@@ -222,8 +200,8 @@ def test_vacancy_api_update_delete_filter_and_alert(tmp_path, monkeypatch):
     assert len(alerts.get_json()["alerts"]) == 1
 
     deleted = client.delete(f"/api/vacancies/{vacancy_id}")
-    assert deleted.status_code == 200
-    assert client.get(f"/api/vacancies/{vacancy_id}").status_code == 404
+    assert deleted.status_code == 403
+    assert client.get(f"/api/vacancies/{vacancy_id}").status_code == 200
 
 
 def test_vacancy_update_filter_and_deadline_alert(tmp_path, monkeypatch):
@@ -307,3 +285,157 @@ def test_vacancy_update_filter_and_deadline_alert(tmp_path, monkeypatch):
         assert False
     except ValueError:
         pass
+
+
+def test_get_vacancies_does_not_write(monkeypatch, tmp_path):
+    db = tmp_path / "formbharat.db"
+    app = _load_app(monkeypatch, tmp_path, db)
+    vacancy.init_vacancy_db()
+    vacancy_id = vacancy.create_vacancy(
+        title="Read only",
+        organization="Org",
+        official_link="https://example.gov.in/read",
+    )
+    connection = sqlite3.connect(db)
+    before = connection.execute(
+        "SELECT id, title, updated_at FROM vacancies ORDER BY id"
+    ).fetchall()
+    connection.close()
+
+    def must_not_publish():
+        raise AssertionError("GET must not publish notices")
+
+    import app.official_notices as notices
+    monkeypatch.setattr(notices, "publish_official_notices", must_not_publish)
+    response = app.test_client().get("/api/vacancies")
+
+    connection = sqlite3.connect(db)
+    after = connection.execute(
+        "SELECT id, title, updated_at FROM vacancies ORDER BY id"
+    ).fetchall()
+    connection.close()
+    body = response.get_json()
+    assert response.status_code == 200
+    assert body["success"] is True
+    assert [item["id"] for item in body["vacancies"]] == [vacancy_id]
+    assert before == after
+
+
+def test_anonymous_vacancy_writes_are_denied(monkeypatch, tmp_path):
+    client = _load_app(monkeypatch, tmp_path).test_client()
+    body = {
+        "title": "Hidden",
+        "organization": "Org",
+        "official_link": "https://example.gov.in/hidden",
+        "trust_status": "curated",
+    }
+
+    created = client.post("/api/vacancies", json=body)
+    updated = client.put("/api/vacancies/1", json={"title": "Changed", "trust_status": "verified"})
+    deleted = client.delete("/api/vacancies/1")
+    listed = client.get("/api/vacancies")
+
+    assert created.status_code == 401
+    assert created.get_json()["error"] == "Login is required."
+    assert updated.status_code == 401
+    assert deleted.status_code == 401
+    assert listed.status_code == 200
+
+
+def test_signed_in_catalog_writes_are_denied(monkeypatch, tmp_path):
+    client = _signed(monkeypatch, tmp_path)
+    vacancy_id = vacancy.create_vacancy(
+        title="Stored Notice",
+        organization="Org",
+        official_link="https://example.gov.in/stored",
+    )
+    created = client.post("/api/vacancies", json={
+        "title": "Member Notice",
+        "organization": "Org",
+        "official_link": "https://example.gov.in/member",
+        "trust_status": "curated",
+        "verification_evidence": "client",
+        "_allow_curated": True,
+    })
+    updated = client.put(f"/api/vacancies/{vacancy_id}", json={
+        "title": "Changed",
+        "trust_status": "verified",
+        "_allow_curated": True,
+    })
+    deleted = client.delete(f"/api/vacancies/{vacancy_id}")
+    kept = vacancy.get_vacancy(vacancy_id)
+
+    assert created.status_code == 403
+    assert updated.status_code == 403
+    assert deleted.status_code == 403
+    assert created.get_json()["error"] == "Catalog changes are not available to this account."
+    assert kept["title"] == "Stored Notice"
+    assert kept["trust_status"] == "unverified"
+    assert len(vacancy.list_vacancies()) == 1
+
+
+def test_anonymous_curated_import_is_denied(monkeypatch, tmp_path):
+    app = _load_app(monkeypatch, tmp_path)
+    imported = app.test_client().post("/api/vacancies/import-curated")
+    listed = app.test_client().get("/api/vacancies")
+
+    assert imported.status_code == 401
+    assert imported.get_json()["error"] == "Login is required."
+    assert vacancy.list_vacancies() == []
+    assert listed.status_code == 200
+    assert listed.get_json()["vacancies"] == []
+
+
+def test_ordinary_account_cannot_import_curated(monkeypatch, tmp_path):
+    client = _signed(monkeypatch, tmp_path)
+    imported = client.post("/api/vacancies/import-curated")
+
+    assert imported.status_code == 403
+    assert imported.get_json()["error"] == "Catalog changes are not available to this account."
+    assert vacancy.list_vacancies() == []
+
+
+def test_curated_import_still_marks_the_local_catalog(monkeypatch, tmp_path):
+    from app.official_notices import publish_official_notices
+
+    app = _load_app(monkeypatch, tmp_path)
+    changed = publish_official_notices()
+    saved = vacancy.list_vacancies()
+    listed = app.test_client().get("/api/vacancies")
+    eligibility = app.test_client().get(
+        f"/api/vacancies/{saved[0]['id']}/eligibility"
+    )
+
+    assert changed
+    assert saved
+    assert all(item["trust_status"] == "curated" for item in saved)
+    assert listed.status_code == 200
+    assert [item["id"] for item in listed.get_json()["vacancies"]] == [
+        item["id"] for item in saved
+    ]
+    assert eligibility.status_code == 400
+    assert eligibility.get_json()["error"] == "profile_id is required"
+
+
+def test_ordinary_account_cannot_change_curated_entries(monkeypatch, tmp_path):
+    from app.official_notices import publish_official_notices
+
+    app = _load_app(monkeypatch, tmp_path)
+    publish_official_notices()
+    curated = next(
+        item for item in vacancy.list_vacancies()
+        if item["trust_status"] == "curated"
+    )
+    from app.testing_access import sign_in_test_client
+    client = sign_in_test_client(app.test_client(), 21)
+    updated = client.put(
+        f"/api/vacancies/{curated['id']}",
+        json={"title": "Tampered", "trust_status": "unverified"},
+    )
+    deleted = client.delete(f"/api/vacancies/{curated['id']}")
+    kept = vacancy.get_vacancy(curated["id"])
+
+    assert updated.status_code == 403
+    assert deleted.status_code == 403
+    assert kept["title"] == curated["title"]
+    assert kept["trust_status"] == "curated"

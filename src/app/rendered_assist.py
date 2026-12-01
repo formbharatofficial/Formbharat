@@ -118,7 +118,7 @@ def _profile_id(profile_id):
     return profile_id
 
 
-def _assist_html(local_url, html, verified_profile, documents=None, attachment_dir=None):
+def _assist_html(local_url, html, verified_profile, documents=None, attachment_dir=None, session=None, profile_id=None, board_context=None):
     if not isinstance(html, str) or not html.strip():
         raise ValueError("rendered html must be a non-empty string")
 
@@ -140,15 +140,44 @@ def _assist_html(local_url, html, verified_profile, documents=None, attachment_d
         if ai_result.get("reason"):
             field["ai_block_reason"] = ai_result["reason"]
 
-    matched = match_profile_to_fields(analyzed, verified_profile)
+    matched = match_profile_to_fields(analyzed, verified_profile, documents=documents)
     from app.gemini_assist import assist_fields
     assist_fields(matched, verified_profile)
     attachments = []
     if documents is not None and attachment_dir is not None:
         from app.form_attachments import plan_attachments
-        attachments = plan_attachments(matched, documents, attachment_dir)
+        consents = getattr(session, "attachment_consents", None) if session is not None else None
+        attachments = plan_attachments(
+            matched,
+            documents,
+            attachment_dir,
+            profile_id=profile_id,
+            page_url=local_url,
+            consents=consents,
+        )
     withheld = apply_fill_boundaries(matched)
     filled = fill_form(html, matched)
+    from app.form_workflow import WorkflowSession, plan_page
+
+    store = session if isinstance(session, WorkflowSession) else WorkflowSession()
+    workflow = plan_page(
+        {
+            "url": local_url,
+            "fields": matched,
+            "controls": [],
+            "evidence": {
+                "read": True,
+                "protected": False,
+                "final": False,
+                "sensitive_inputs": False,
+                "page_text": "",
+            },
+        },
+        verified_profile,
+        documents,
+        store,
+        board_context=board_context,
+    )
     return {
         "url": local_url,
         "submitted": False,
@@ -160,6 +189,15 @@ def _assist_html(local_url, html, verified_profile, documents=None, attachment_d
         "filled_count": filled["filled_count"],
         "skipped_count": filled["skipped_count"],
         "attachments": attachments,
+        "questions": workflow.get("questions") or [],
+        "workflow": {
+            "stop": workflow.get("stop") or "",
+            "reason": workflow.get("reason") or "",
+            "completed": workflow.get("completed") or [],
+            "pending": [item.get("field_key") for item in workflow.get("questions") or []],
+            "pages": store.pages,
+            "board_context": workflow.get("board_context"),
+        },
     }
 
 
@@ -175,7 +213,55 @@ def assist_rendered_page(browser, url, verified_profile):
     return _assist_html(local_url, browser.open(local_url), verified_profile)
 
 
-def assist_verified_profile(browser, url, profile_id, reread=False, learner_choice=None):
+def _registration_identity(profile_id):
+    """The signed-in slot owner. No registration number is included."""
+    try:
+        from app.ownership import profile_owner
+
+        owner = profile_owner(profile_id)
+    except Exception:
+        return None
+    if not isinstance(owner, int) or owner < 1:
+        return None
+    return {"profile_id": profile_id, "owner_user_id": owner}
+
+
+def _board_context_for_vacancy(vacancy_id):
+    """Load trusted board metadata for one vacancy. No registration number is read."""
+    if vacancy_id in (None, ""):
+        return None
+    from app.form_workflow import trusted_board_context
+    from app.vacancy import get_vacancy
+
+    if isinstance(vacancy_id, bool):
+        return trusted_board_context(vacancy="malformed")
+    try:
+        selected = int(vacancy_id)
+    except (TypeError, ValueError):
+        return trusted_board_context(vacancy="malformed")
+    if selected < 1:
+        return trusted_board_context(vacancy="malformed")
+    try:
+        vacancy = get_vacancy(selected)
+    except Exception:
+        return trusted_board_context(vacancy="malformed")
+    if not isinstance(vacancy, dict):
+        return trusted_board_context(vacancy="malformed")
+    return trusted_board_context(vacancy=vacancy)
+
+
+def assist_verified_profile(
+    browser,
+    url,
+    profile_id,
+    reread=False,
+    learner_choice=None,
+    field_answers=None,
+    application_id=None,
+    vacancy_id=None,
+    form_key="",
+    continue_existing=False,
+):
     """Fill a local page from the verified profile stored for profile_id.
 
     A caller-supplied profile dictionary is not accepted. An unverified
@@ -184,7 +270,33 @@ def assist_verified_profile(browser, url, profile_id, reread=False, learner_choi
     from app.verified_profile import get_verified_profile
 
     selected = _profile_id(profile_id)
+    from app.fill_fee import claim_agent_start
     from app.ownership import assert_slot_access
+
+    from app.profile_document_verification import filling_gate
+
+    blocked = filling_gate(selected)
+    if blocked:
+        return {
+            "success": False,
+            "blocked": True,
+            "reason": "profile_document_mismatch",
+            "verification": blocked,
+            "filled_count": 0,
+            "skipped_count": 0,
+            "review": {"proposed": [], "attachments": []},
+            "attachments": [],
+            "profile_id": selected,
+            "verified_profile": False,
+            "submitted": False,
+        }
+    claim_agent_start(
+        application_id,
+        selected,
+        vacancy_id=vacancy_id,
+        form_key=form_key,
+        continue_existing=continue_existing or reread,
+    )
     assert_slot_access(selected)
     import shutil
     import tempfile
@@ -194,8 +306,27 @@ def assist_verified_profile(browser, url, profile_id, reread=False, learner_choi
     from app.fill_profile import with_saved_identity
 
     local_url = _local_page(url)
+    from app.form_workflow import WorkflowSession, accept_answer
+    from app.formbharat_agent import FormBharatAgent
+
+    if not isinstance(getattr(browser, "workflow_session", None), WorkflowSession):
+        browser.workflow_session = WorkflowSession()
+    # Keep one Agent facade on the browser so fill + plan share workflow state.
+    if not isinstance(getattr(browser, "formbharat_agent", None), FormBharatAgent):
+        browser.formbharat_agent = FormBharatAgent(workflow=browser.workflow_session)
+    elif getattr(browser.formbharat_agent, "workflow", None) is not browser.workflow_session:
+        browser.formbharat_agent.workflow = browser.workflow_session
+    for item in field_answers or []:
+        if isinstance(item, dict):
+            accept_answer(
+                browser.workflow_session,
+                item.get("field_key"),
+                item.get("value"),
+                item.get("field") if isinstance(item.get("field"), dict) else None,
+            )
     stored = get_verified_profile(selected)
     fill_from = with_saved_identity(stored, selected) if stored is not None else None
+    board_context = _board_context_for_vacancy(vacancy_id)
     if reread and callable(getattr(browser, "read_current", None)):
         html = browser.read_current()
     else:
@@ -205,7 +336,24 @@ def assist_verified_profile(browser, url, profile_id, reread=False, learner_choi
         and fill_from is not None
         and callable(getattr(browser, "apply_ai_guide", None))
     ):
-        html = browser.apply_ai_guide(fill_from, learner_choice)
+        # AI-first: pass ModelProvider proposer into Universal Engine when available.
+        proposer = None
+        agent = getattr(browser, "formbharat_agent", None)
+        if agent is not None and getattr(getattr(agent, "provider", None), "available", lambda: False)():
+            try:
+                from app.agent_brain import field_proposer
+
+                proposer = field_proposer(agent.provider, usage=getattr(agent, "usage", None))
+            except Exception:
+                proposer = getattr(agent, "_semantic_ask", None)
+        html = browser.apply_ai_guide(
+            fill_from,
+            learner_choice,
+            profile_id=selected,
+            board_context=board_context,
+            registration_identity=_registration_identity(selected),
+            proposer=proposer,
+        )
     elif learner_choice and callable(getattr(browser, "apply_learner_choices", None)):
         html = browser.apply_learner_choices(learner_choice)
     documents = saved_documents(selected) if stored is not None else None
@@ -217,6 +365,9 @@ def assist_verified_profile(browser, url, profile_id, reread=False, learner_choi
             fill_from,
             documents=documents,
             attachment_dir=directory,
+            session=getattr(browser, "workflow_session", None),
+            profile_id=selected,
+            board_context=board_context,
         )
         if callable(getattr(browser, "attach_files", None)):
             browser.attach_files(result["attachments"])
@@ -225,6 +376,8 @@ def assist_verified_profile(browser, url, profile_id, reread=False, learner_choi
                 directory = None
         if callable(getattr(browser, "apply_filled", None)):
             browser.apply_filled(result["filled"])
+        if callable(getattr(browser, "field_report", None)):
+            result["browser_report"] = browser.field_report()
         visible = public_attachments(result["attachments"])
     finally:
         if directory is not None:
@@ -264,8 +417,8 @@ def _run_local_assist(payload, sessions, browser_factory):
 
     profile_id = _profile_id(payload.get("profile_id"))
     action = payload.get("action") or "open"
-    if action not in {"open", "reread", "close"}:
-        raise ValueError("action must be open, reread, or close")
+    if action not in {"open", "reread", "resume", "close"}:
+        raise ValueError("action must be open, reread, resume, or close")
 
     if action == "close":
         browser = sessions.pop(profile_id, None)
@@ -273,7 +426,62 @@ def _run_local_assist(payload, sessions, browser_factory):
             browser.close()
         return {"success": True, "closed": True, "submitted": False}
 
+    def _require_payment():
+        if action == "close":
+            return
+        from app.fill_fee import claim_agent_start, consume_agent_start
+
+        if payload.get("start_nonce"):
+            consume_agent_start(
+                payload.get("application_id"),
+                profile_id,
+                payload.get("start_nonce"),
+                vacancy_id=payload.get("vacancy_id"),
+                form_key=payload.get("form_key") or "",
+            )
+            return
+        claim_agent_start(
+            payload.get("application_id"),
+            profile_id,
+            vacancy_id=payload.get("vacancy_id"),
+            form_key=payload.get("form_key") or "",
+            continue_existing=action in {"reread", "resume"},
+        )
+
+    if action == "resume":
+        _require_payment()
+        browser = sessions.get(profile_id)
+        if browser is None or not callable(getattr(browser, "resume", None)):
+            raise ValueError("open a local page before resuming it")
+        status = browser.resume()
+        if not status.get("resumed"):
+            return {
+                "success": True,
+                "resumed": False,
+                "paused": True,
+                "reason": status.get("reason"),
+                "message": status.get("message") or "",
+                "submitted": False,
+            }
+        url = getattr(browser, "url", None) or payload.get("url")
+        result = assist_verified_profile(
+            browser,
+            url,
+            profile_id,
+            reread=True,
+            learner_choice=payload.get("learner_choice"),
+            field_answers=payload.get("field_answers"),
+            application_id=payload.get("application_id"),
+            vacancy_id=payload.get("vacancy_id"),
+            form_key=payload.get("form_key") or "",
+            continue_existing=True,
+        )
+        result["resumed"] = True
+        result["success"] = True
+        return result
+
     if action == "reread":
+        _require_payment()
         browser = sessions.get(profile_id)
         if browser is None or not callable(getattr(browser, "read_current", None)):
             raise ValueError("open a local page before rereading it")
@@ -284,9 +492,15 @@ def _run_local_assist(payload, sessions, browser_factory):
             profile_id,
             reread=True,
             learner_choice=payload.get("learner_choice"),
+            field_answers=payload.get("field_answers"),
+            application_id=payload.get("application_id"),
+            vacancy_id=payload.get("vacancy_id"),
+            form_key=payload.get("form_key") or "",
+            continue_existing=True,
         )
     else:
         url = _local_page(payload.get("url"))
+        _require_payment()
         browser = sessions.get(profile_id)
         if browser is None:
             browser = browser_factory()
@@ -297,6 +511,11 @@ def _run_local_assist(payload, sessions, browser_factory):
             profile_id,
             reread=False,
             learner_choice=payload.get("learner_choice"),
+            field_answers=payload.get("field_answers"),
+            application_id=payload.get("application_id"),
+            vacancy_id=payload.get("vacancy_id"),
+            form_key=payload.get("form_key") or "",
+            continue_existing=True,
         )
 
     result["success"] = True
@@ -313,10 +532,21 @@ class RenderedAssistSession:
     def __init__(self, browser):
         self._browser = browser
 
-    def read(self, url, profile_id):
-        return assist_verified_profile(self._browser, url, profile_id)
-
-    def reread(self, url, profile_id):
+    def read(self, url, profile_id, application_id=None, vacancy_id=None):
         return assist_verified_profile(
-            self._browser, url, profile_id, reread=True
+            self._browser,
+            url,
+            profile_id,
+            application_id=application_id,
+            vacancy_id=vacancy_id,
+        )
+
+    def reread(self, url, profile_id, application_id=None, vacancy_id=None):
+        return assist_verified_profile(
+            self._browser,
+            url,
+            profile_id,
+            reread=True,
+            application_id=application_id,
+            vacancy_id=vacancy_id,
         )

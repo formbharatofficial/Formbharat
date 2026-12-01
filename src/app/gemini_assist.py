@@ -10,15 +10,14 @@ import json
 import os
 import re
 from urllib.error import URLError
-from urllib.request import Request, urlopen
 
+from app.model_client import complete
 from app.profile import PROFILE_FIELDS
 from app.runtime_config import gemini_api_key
 
 
-PLANNER_MODEL = "gemini-3.8-flash"
-FILLER_MODEL = "gemini-3.5-flash-lite"
-_ENDPOINT = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+PLANNER_MODEL = "gemini-flash-lite-latest"
+FILLER_MODEL = "gemini-flash-lite-latest"
 
 _WORDS = re.compile(r"[^a-z0-9\u0900-\u097f]+", re.IGNORECASE)
 _USER_WORDS = {
@@ -124,23 +123,7 @@ def _parse_model_json(text):
 
 
 def _post(model, prompt, key):
-    body = json.dumps({
-        "contents": [{"parts": [{"text": prompt}]}],
-        "generationConfig": {"temperature": 0, "responseMimeType": "application/json"},
-    }).encode("utf-8")
-    request = Request(
-        _ENDPOINT.format(model=model),
-        data=body,
-        headers={
-            "Content-Type": "application/json",
-            "x-goog-api-key": key,
-        },
-        method="POST",
-    )
-    with urlopen(request, timeout=20) as response:
-        payload = json.loads(response.read().decode("utf-8"))
-    parts = payload["candidates"][0]["content"]["parts"]
-    return _parse_model_json(parts[0].get("text") or "")
+    return _parse_model_json(complete(model, prompt, key, timeout=20))
 
 
 def _http_ask(kind, fields, profile_keys):
@@ -166,9 +149,9 @@ def _http_ask(kind, fields, profile_keys):
             "Do not return a person's data, only the key name. "
             "Read group, the row caption, before the box placeholder. "
             "The applicant's own first, middle, last, or full name uses name. "
-            "A relation, father, husband, spouse, or guardian row uses father_name. "
-            "A mother row uses mother_name. Never put name into a relative's box. "
-            "If that relative is not in the allowed keys, use an empty profile_key. "
+            "A clearly labeled father row uses father_name; a clearly labeled mother row uses mother_name. "
+            "A clearly labeled guardian row uses guardian_name. Never put name into a relative's box. "
+            "An ambiguous relation, spouse, or husband row must use an empty profile_key; never guess. "
             "Code splits the saved name. A date box that shows DD-MM-YYYY uses dob. "
             "An RTO or office list uses district. A house, street, locality, or location box uses address. "
             "A pincode box uses pincode. Gender uses gender. "
@@ -242,7 +225,7 @@ def assist_fields(fields, profile, ask=None):
             continue
         from app.profile_parts import assigned_key, written_value
 
-        profile_key = assigned_key(field, str(item.get("profile_key") or ""))
+        profile_key = assigned_key(field, str(item.get("profile_key") or ""), saved)
         if profile_key not in PROFILE_FIELDS:
             continue
         value = str(saved.get(profile_key) or "").strip()

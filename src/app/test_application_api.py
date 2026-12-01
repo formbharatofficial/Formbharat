@@ -1,4 +1,5 @@
 import importlib.util
+import sqlite3
 from pathlib import Path
 
 import app.application_tracker as tracker
@@ -37,7 +38,18 @@ def _client(tmp_path, monkeypatch):
         organization="Org",
         official_link="https://example.gov.in/tracked",
     )
-    return _load_app(), vacancy_id
+    client = _load_app()
+    connection = sqlite3.connect(db)
+    try:
+        connection.execute("UPDATE profile SET owner_user_id = 7 WHERE id = 1")
+        connection.execute("UPDATE profile SET owner_user_id = 8 WHERE id = 2")
+        connection.commit()
+    finally:
+        connection.close()
+    from app.testing_access import bind_test_session
+    with client.session_transaction() as session:
+        bind_test_session(session, 7)
+    return client, vacancy_id
 
 
 def test_application_api_rejects_coerced_profile_ids(tmp_path, monkeypatch):
@@ -128,10 +140,23 @@ def test_application_api_creates_lists_filters_and_isolates_profiles(
     assert application["status"] == "draft"
     application_id = application["id"]
 
-    client.post(
+    rejected = client.post(
         "/api/applications",
         json={"profile_id": 1, "title": "Submitted Exam", "status": "submitted"},
     )
+    assert rejected.status_code == 400
+    assert "personally submitted" in rejected.get_json()["error"]
+    opened = client.post(
+        "/api/applications",
+        json={"profile_id": 1, "title": "Submitted Exam"},
+    )
+    opened_id = opened.get_json()["application"]["id"]
+    confirmed = client.put(
+        f"/api/applications/1/{opened_id}",
+        json={"confirm_submission": True},
+    )
+    assert confirmed.status_code == 200
+    assert confirmed.get_json()["application"]["status"] == "submitted"
     client.post(
         "/api/applications",
         json={"profile_id": 2, "title": "Other Profile Exam"},
@@ -139,8 +164,8 @@ def test_application_api_creates_lists_filters_and_isolates_profiles(
 
     listed = client.get("/api/applications/1")
     assert listed.status_code == 200
-    assert listed.get_json()["authenticated_account"] is False
-    assert listed.get_json()["access"] == "profile_slot"
+    assert listed.get_json()["authenticated_account"] is True
+    assert listed.get_json()["access"] == "account"
     listed_items = listed.get_json()["applications"]
     titles = [item["title"] for item in listed_items]
     assert titles == ["Submitted Exam", "SSC CGL"]
@@ -155,20 +180,28 @@ def test_application_api_creates_lists_filters_and_isolates_profiles(
     assert [item["title"] for item in filtered_items] == ["Submitted Exam"]
 
     other = client.get(f"/api/applications/2/{application_id}")
-    assert other.status_code == 404
-    assert other.get_json()["error"] == "Application not found"
+    assert other.status_code == 403
 
     other_history = client.get(f"/api/applications/2/{application_id}/history")
-    assert other_history.status_code == 404
+    assert other_history.status_code == 403
 
     other_update = client.put(
         f"/api/applications/2/{application_id}",
         json={"status": "withdrawn"},
     )
-    assert other_update.status_code == 404
+    assert other_update.status_code == 403
     assert client.get(
         f"/api/applications/1/{application_id}"
     ).get_json()["application"]["status"] == "draft"
+
+
+def test_anonymous_application_read_and_write_are_rejected(tmp_path, monkeypatch):
+    client, _vacancy_id = _client(tmp_path, monkeypatch)
+    anonymous = client.application.test_client()
+    created = anonymous.post("/api/applications", json={"profile_id": 1, "title": "No access"})
+    listed = anonymous.get("/api/applications/1")
+    assert created.status_code == 403
+    assert listed.status_code == 403
 
 
 def test_application_api_status_update_is_stored_in_history(tmp_path, monkeypatch):

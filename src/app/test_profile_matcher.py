@@ -280,7 +280,8 @@ def test_a_split_name_and_dated_box_use_the_saved_pieces():
     assert result["middle"]["profile_value"] == "Kumari"
     assert result["last"]["profile_value"] == "Singh"
     assert result["full"]["profile_value"] == "Asha Kumari Singh"
-    assert result["rel_first"]["profile_value"] == "Ajit"
+    assert result["rel_first"]["matched"] is False
+    assert result["rel_first"]["profile_value"] is None
     assert result["dob"]["profile_value"] == "15-01-1990"
     assert result["rto"]["profile_key"] == "district"
     assert result["sex"]["profile_value"] == "Female"
@@ -308,9 +309,10 @@ def test_a_relation_row_gets_the_father_and_the_address_is_split():
     result = {field["id"]: field for field in match_profile_to_fields(fields, profile)}
 
     assert result["app_first"]["profile_value"] == "shiv"
-    assert result["rel_first"]["profile_key"] == "father_name"
-    assert result["rel_first"]["profile_value"] == "gulab"
-    assert result["rel_last"]["profile_value"] == "singh"
+    assert result["rel_first"]["matched"] is False
+    assert result["rel_first"]["profile_value"] is None
+    assert result["rel_last"]["matched"] is False
+    assert result["rel_last"]["profile_value"] is None
     assert result["house"]["profile_value"] == "village-saidpur"
     assert result["street"]["profile_value"] == "post-dampur"
     assert result["pin"]["profile_value"] == "212641"

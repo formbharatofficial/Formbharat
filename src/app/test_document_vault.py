@@ -30,11 +30,27 @@ def _document_client(monkeypatch, tmp_path, saved_profile_ids=()):
     for profile_id in saved_profile_ids:
         profile.save_profile({"name": f"User {profile_id}"}, profile_id)
 
+    if saved_profile_ids:
+        connection = sqlite3.connect(db_path)
+        try:
+            connection.executemany(
+                "UPDATE profile SET owner_user_id = ? WHERE id = ?",
+                [(101 if profile_id == 1 else 102, profile_id) for profile_id in saved_profile_ids],
+            )
+            connection.commit()
+        finally:
+            connection.close()
+
     app = Flask(__name__)
     app.config["TESTING"] = True
+    app.secret_key = "document-test"
     document_vault.register_document_vault(app)
     from app.request_guard import attach_csrf
-    return attach_csrf(app.test_client())
+    client = attach_csrf(app.test_client())
+    from app.testing_access import bind_test_session
+    with client.session_transaction() as session:
+        bind_test_session(session, 101)
+    return client
 
 
 def test_vault_registration_creates_documents_table_for_a_fresh_database(
@@ -64,6 +80,13 @@ def test_vault_registration_creates_documents_table_for_a_fresh_database(
         "processing_status",
         "file_size",
         "capture_source",
+        "user_reviewed",
+        "reviewed_at",
+        "reviewed_by_user_id",
+        "review_profile_id",
+        "review_file_hash",
+        "review_content_hash",
+        "review_statement",
     }
 
 
@@ -392,9 +415,17 @@ def test_ocr_failure_is_stored_as_failed_processing(monkeypatch, tmp_path):
     profile.save_profile({"name": "User 1"}, 1)
     app = Flask(__name__)
     app.config["TESTING"] = True
+    app.secret_key = "document-ocr-test"
     document_vault.register_document_vault(app)
     from app.request_guard import attach_csrf
     client = attach_csrf(app.test_client())
+    connection = sqlite3.connect(db_path)
+    connection.execute("UPDATE profile SET owner_user_id = 101 WHERE id = 1")
+    connection.commit()
+    connection.close()
+    from app.testing_access import bind_test_session
+    with client.session_transaction() as session:
+        bind_test_session(session, 101)
 
     response = client.post(
         "/api/documents/upload",
@@ -527,9 +558,206 @@ def test_document_file_stays_with_its_profile(monkeypatch, tmp_path):
 
     foreign = client.get(f"/api/documents/file/{document_id}?profile_id=2")
     owned = client.get(f"/api/documents/file/{document_id}?profile_id=1")
-    other_list = client.get("/api/documents/2").get_json()
+    other_response = client.get("/api/documents/2")
 
     assert uploaded.status_code == 200
-    assert foreign.status_code == 404
+    assert foreign.status_code == 403
     assert owned.status_code == 200
-    assert other_list["documents"] == []
+    assert other_response.status_code == 403
+
+
+def test_new_ocr_is_stored_with_prefix_and_legacy_ocr_stays_hidden(
+    monkeypatch, tmp_path
+):
+    from app.document_encryption import TEXT_PREFIX, protect_text
+    from app.testing_access import bind_test_session
+
+    monkeypatch.setenv("FORMBHARAT_DOCUMENT_KEY", "11" * 32)
+    monkeypatch.setenv("FORMBHARAT_REQUIRE_DOCUMENT_ENCRYPTION", "1")
+    client = _document_client(monkeypatch, tmp_path, saved_profile_ids=(1, 2))
+    monkeypatch.setattr(document_vault, "extract_text", lambda _path: "Fresh OCR line")
+
+    uploaded = client.post(
+        "/api/documents/upload",
+        data={
+            "profile_id": "1",
+            "doc_type": "identity",
+            "file": (BytesIO(PNG + b"fresh-ocr"), "identity.png"),
+        },
+        content_type="multipart/form-data",
+    )
+    assert uploaded.status_code == 200
+
+    db_path = tmp_path / "formbharat.db"
+    connection = sqlite3.connect(db_path)
+    connection.execute(
+        """
+        INSERT INTO documents (
+            profile_id, doc_type, original_filename, storage_path,
+            mime_type, file_hash, extracted_text, extracted_data,
+            verified, created_at, updated_at, document_reference
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            1, "other", "legacy.png", "/tmp/legacy.png",
+            "image/png", "legacy-hash", "Legacy OCR secret",
+            '{"name": "Legacy OCR secret"}',
+            0, "2026-08-01T00:00:00", "2026-08-01T00:00:00",
+            "DOC-LEGACY",
+        ),
+    )
+    connection.execute(
+        """
+        INSERT INTO documents (
+            profile_id, doc_type, original_filename, storage_path,
+            mime_type, file_hash, extracted_text, extracted_data,
+            verified, created_at, updated_at, document_reference
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            1, "pan", "kept.png", "/tmp/kept.png",
+            "image/png", "kept-hash", protect_text("Kept OCR line"),
+            protect_text('{"name": "Kept"}'),
+            0, "2026-08-02T00:00:00", "2026-08-02T00:00:00",
+            "DOC-KEPT",
+        ),
+    )
+    connection.commit()
+    fresh = connection.execute(
+        """
+        SELECT extracted_text, extracted_data FROM documents
+        WHERE original_filename = ?
+        """,
+        ("identity.png",),
+    ).fetchone()
+    legacy = connection.execute(
+        "SELECT extracted_text FROM documents WHERE document_reference = ?",
+        ("DOC-LEGACY",),
+    ).fetchone()
+    connection.close()
+
+    assert fresh[0].startswith(TEXT_PREFIX)
+    assert fresh[1].startswith(TEXT_PREFIX)
+    assert "Fresh OCR line" not in fresh[0]
+    assert legacy[0] == "Legacy OCR secret"
+
+    listed = client.get("/api/documents/1")
+    payload = listed.get_data(as_text=True)
+    assert listed.status_code == 200
+    assert "Fresh OCR line" in payload
+    assert "Kept OCR line" in payload
+    assert "Legacy OCR secret" not in payload
+
+    with client.session_transaction() as session:
+        bind_test_session(session, 102)
+    denied = client.get("/api/documents/1")
+    denied_body = denied.get_data(as_text=True)
+    assert denied.status_code == 403
+    assert "Fresh OCR line" not in denied_body
+    assert "Kept OCR line" not in denied_body
+    assert "Legacy OCR secret" not in denied_body
+
+
+def test_anonymous_document_reads_are_rejected(monkeypatch, tmp_path):
+    client = _document_client(monkeypatch, tmp_path, saved_profile_ids=(1,))
+    anonymous = client.application.test_client()
+    assert anonymous.get("/api/documents/1").status_code == 403
+
+
+def _stored_files(tmp_path):
+    root = tmp_path / "documents"
+    return [path for path in root.rglob("*") if path.is_file()]
+
+
+def test_duplicate_upload_keeps_the_original_encrypted_file(monkeypatch, tmp_path):
+    monkeypatch.setenv("FORMBHARAT_DOCUMENT_KEY", "22" * 32)
+    monkeypatch.setenv("FORMBHARAT_REQUIRE_DOCUMENT_ENCRYPTION", "1")
+    client = _document_client(monkeypatch, tmp_path, saved_profile_ids=(1, 2))
+    payload = PNG + b"same-bytes"
+    first = client.post(
+        "/api/documents/upload",
+        data={
+            "profile_id": "1",
+            "doc_type": "other",
+            "file": (BytesIO(payload), "original.png"),
+        },
+        content_type="multipart/form-data",
+    )
+    assert first.status_code == 200
+    created = first.get_json()
+    assert created["message"] == "Document uploaded successfully"
+    stored = _stored_files(tmp_path)
+    assert len(stored) == 1
+    original_bytes = stored[0].read_bytes()
+    assert original_bytes.startswith(b"FBDOC1")
+
+    duplicate = client.post(
+        "/api/documents/upload",
+        data={
+            "profile_id": "1",
+            "doc_type": "other",
+            "file": (BytesIO(payload), "copy.png"),
+        },
+        content_type="multipart/form-data",
+    )
+    assert duplicate.status_code == 200
+    again = duplicate.get_json()
+    assert again["message"] == "Document already exists"
+    assert again["document_id"] == created["document_id"]
+    assert again["document_reference"] == created["document_reference"]
+    assert stored[0].read_bytes() == original_bytes
+    assert _stored_files(tmp_path) == stored
+
+    listed = client.get("/api/documents/1").get_json()
+    assert listed["count"] == 1
+    assert listed["documents"][0]["id"] == created["document_id"]
+    downloaded = client.get(
+        f"/api/documents/file/{created['document_id']}?profile_id=1"
+    )
+    assert downloaded.status_code == 200
+    assert downloaded.data == payload
+    assert client.get(
+        f"/api/documents/file/{created['document_id']}?profile_id=2"
+    ).status_code == 403
+    assert client.get("/api/documents/2").status_code == 403
+
+
+def test_failed_upload_leaves_no_orphan_and_keeps_the_saved_file(monkeypatch, tmp_path):
+    monkeypatch.setenv("FORMBHARAT_DOCUMENT_KEY", "22" * 32)
+    monkeypatch.setenv("FORMBHARAT_REQUIRE_DOCUMENT_ENCRYPTION", "1")
+    client = _document_client(monkeypatch, tmp_path, saved_profile_ids=(1,))
+    saved = PNG + b"kept"
+    first = client.post(
+        "/api/documents/upload",
+        data={
+            "profile_id": "1",
+            "doc_type": "other",
+            "file": (BytesIO(saved), "kept.png"),
+        },
+        content_type="multipart/form-data",
+    )
+    assert first.status_code == 200
+    document_id = first.get_json()["document_id"]
+    original = _stored_files(tmp_path)[0].read_bytes()
+
+    def fail(_conn):
+        raise RuntimeError("reference failed")
+
+    monkeypatch.setattr(document_vault, "_generate_document_reference", fail)
+    failed = client.post(
+        "/api/documents/upload",
+        data={
+            "profile_id": "1",
+            "doc_type": "other",
+            "file": (BytesIO(PNG + b"orphan"), "orphan.png"),
+        },
+        content_type="multipart/form-data",
+    )
+    assert failed.status_code == 500
+    remaining = _stored_files(tmp_path)
+    assert len(remaining) == 1
+    assert remaining[0].read_bytes() == original
+    assert not any(path.name.endswith(".upload") for path in remaining)
+    downloaded = client.get(f"/api/documents/file/{document_id}?profile_id=1")
+    assert downloaded.status_code == 200
+    assert downloaded.data == saved

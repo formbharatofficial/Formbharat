@@ -4,7 +4,8 @@ Dates come from the notice or the Press Information Bureau.
 A missing date stays empty. The same official link is saved once.
 """
 
-from app.vacancy import create_vacancy, delete_vacancy, list_vacancies, update_vacancy
+from app.vacancy import save_notice_version
+from app.vacancy_sources import TRUST_CURATED, source_for_url, trust_for_entry
 
 
 OFFICIAL_NOTICES = (
@@ -260,25 +261,44 @@ OFFICIAL_NOTICES = (
 )
 
 
+_NOTICE_IDS = (
+    "rrb-cen-08-2026-station-master",
+    "rrb-cen-06-2026-ntpc",
+    "ssc-je-2026",
+    "ssc-si-capf-2026",
+    "ssc-chsl-2026",
+    "ssc-gd-2026-result",
+    "ssc-chsl-2025-final-result",
+    "ssc-stenographer-2025-marks",
+    "ssc-phase-xiv-2026-answer-key",
+    "ssc-cgl-2026-admit-card",
+    "ssc-je-2026-admit-card",
+    "rrb-cen-04-2026-admit-card",
+    "nta-jee-main-2027-session-1",
+    "nta-niftee-2027",
+    "tg-kamareddy-ayush-2026",
+    "tg-yadadri-ayush-2026",
+)
+
+
 def publish_official_notices():
-    """Save each official notice once. The same link keeps one row."""
-    grouped = {}
-    for item in list_vacancies():
-        grouped.setdefault(item.get("official_link"), []).append(item)
-    added = []
-    for notice in OFFICIAL_NOTICES:
-        matches = grouped.get(notice["official_link"], [])
-        if not matches:
-            added.append(create_vacancy(**notice))
-            continue
-        current = matches[0]
-        same = (
-            current.get("title") == notice["title"]
-            and (current.get("application_end") or "") == notice.get("application_end", "")
-        )
-        if not same:
-            update_vacancy(current["id"], **notice)
-            added.append(current["id"])
-        for extra in matches[1:]:
-            delete_vacancy(extra["id"])
-    return added
+    """Import the curated catalog without deleting or overwriting saved rows.
+
+    This is an explicit local import. It does not fetch a website and it does
+    not mark a notice officially verified.
+    """
+    if len(_NOTICE_IDS) != len(OFFICIAL_NOTICES):
+        raise RuntimeError("curated notice ids do not match the catalog")
+    changed = []
+    for notice_id, notice in zip(_NOTICE_IDS, OFFICIAL_NOTICES):
+        record = dict(notice)
+        link = record.get("official_link") or ""
+        source = source_for_url(link)
+        record["notice_id"] = notice_id
+        record["notification_url"] = link
+        record["source_id"] = source["source_id"] if source else ""
+        curated = trust_for_entry(record["source_id"], link, curated=True) == TRUST_CURATED
+        result = save_notice_version(record, curated=curated)
+        if result["action"] != "skipped":
+            changed.append(result["id"])
+    return changed

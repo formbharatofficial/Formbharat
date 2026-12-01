@@ -160,13 +160,17 @@ def _load_main(monkeypatch, tmp_path):
     loaded = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(loaded)
     loaded.app.config["TESTING"] = True
+    loaded.app.secret_key = "request-guard-test"
+    from app.testing_access import own_test_profiles, sign_in_test_client
+    own_test_profiles(db, (1,), user_id=71)
+    loaded._test_client = sign_in_test_client(loaded.app.test_client(), 71)
     return loaded
 
 
 def test_local_assist_route_rejects_bad_urls_and_profile_payloads(
     monkeypatch, tmp_path
 ):
-    client = _load_main(monkeypatch, tmp_path).app.test_client()
+    client = _load_main(monkeypatch, tmp_path)._test_client
 
     remote = client.post(
         "/api/local-assist",
@@ -190,7 +194,7 @@ def test_local_assist_route_rejects_bad_urls_and_profile_payloads(
 
 
 def test_profile_form_post_requires_the_page_token(monkeypatch, tmp_path):
-    client = _load_main(monkeypatch, tmp_path).app.test_client()
+    client = _load_main(monkeypatch, tmp_path)._test_client
     page = client.get("/profile")
     token = BeautifulSoup(page.get_data(as_text=True), "html.parser").find(
         "input",

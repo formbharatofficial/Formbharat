@@ -27,9 +27,9 @@ Those official texts do not publish one fixed registration-number pattern. FormB
 
 A row is written only when consent is the JSON value true.
 
-The row stores the board, record type (`ssc_otr` or `rrb_candidate_account`), registration number, status `user_confirmed`, confirmation source `user`, account path, consent version, consent text, consent time, profile slot, and the signed-in account id when there is one.
+The row stores the board, record type (`ssc_otr` or `rrb_candidate_account`, or a later board's type), registration number, status `user_confirmed`, confirmation source `user`, account path, consent version, consent text, consent time, profile slot, and the signed-in account id. The table has no SSC-only or RRB-only number column.
 
-When `FORMBHARAT_DOCUMENT_KEY` is a valid 32-byte key, the number is protected with the existing `FBTEXT1` helper. Without a key, the number stays plaintext. If `FORMBHARAT_REQUIRE_DOCUMENT_ENCRYPTION` is on and the key is missing, the save is rejected. This is not a second encryption scheme, and plaintext mode is not called encrypted.
+A new number is stored only with the existing `FBTEXT1` helper and a valid `FORMBHARAT_DOCUMENT_KEY`. There is no plaintext fallback. An older plaintext row is not shown, replaced, or migrated automatically. An ownerless row is not returned to any account.
 
 ## What is not stored
 
@@ -38,6 +38,10 @@ The board password, OTP, CAPTCHA, session cookie, authentication token, and Aadh
 ## Deletion
 
 Deleting a record removes that row, including the consent text and the number. The number is not written to an application log.
+
+## Profile
+
+The signed-in profile page links to `/profile/registrations`. That page lists one card for every registered board. Saving, replacing, and deleting happen only from an explicit form. The number is not put in the page address.
 
 ## Live portal
 

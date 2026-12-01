@@ -1,10 +1,10 @@
 import json
 import sqlite3
 
-from app.runtime_config import database_path
+from app.runtime_config import ConfiguredDatabase
 
 
-DB_PATH = database_path()
+DB_PATH = ConfiguredDatabase()
 MAX_PROFILES = 5
 
 PROFILE_FIELDS = (
@@ -164,6 +164,14 @@ def save_profile(data, profile_id=1):
     if not isinstance(data, dict):
         raise ValueError("profile data must be a dictionary")
 
+    from app.profile_crypto import (
+        require_encryption_for_write,
+        reveal_profile_value,
+        seal_profile_value,
+    )
+
+    require_encryption_for_write()
+
     values = {
         field: str(data.get(field, PROFILE_DEFAULTS[field])).strip()
         for field in BASE_PROFILE_FIELDS
@@ -173,6 +181,11 @@ def save_profile(data, profile_id=1):
     ]
     for field in optional_fields:
         values[field] = str(data[field] or "").strip()
+
+    sealed = {
+        field: seal_profile_value(field, values[field])
+        for field in values
+    }
 
     columns = ["id", *BASE_PROFILE_FIELDS, *optional_fields]
     column_list = ", ".join(columns)
@@ -193,7 +206,7 @@ def save_profile(data, profile_id=1):
             )
         else:
             changed = any(
-                str(existing[index] or "") != values[field]
+                reveal_profile_value(field, existing[index]) != values[field]
                 for index, field in enumerate(columns[1:])
             )
 
@@ -203,7 +216,7 @@ def save_profile(data, profile_id=1):
             VALUES ({placeholders})
             ON CONFLICT(id) DO UPDATE SET {updates}
             """,
-            [profile_id, *(values[field] for field in columns[1:])],
+            [profile_id, *(sealed[field] for field in columns[1:])],
         )
         if changed and _verified_profile_table_exists(conn):
             conn.execute(
@@ -213,6 +226,9 @@ def save_profile(data, profile_id=1):
         conn.commit()
     finally:
         conn.close()
+    from app.profile_document_verification import reverify_profile_documents
+
+    reverify_profile_documents(profile_id)
 
 
 def _first_save_disagrees_with_verified(conn, profile_id, values):
@@ -224,8 +240,10 @@ def _first_save_disagrees_with_verified(conn, profile_id, values):
     ).fetchone()
     if row is None or row[1] != 1:
         return False
+    from app.profile_crypto import reveal_verified_payload
+
     try:
-        stored = json.loads(row[0] or "{}")
+        stored = json.loads(reveal_verified_payload(row[0]) or "{}")
     except (TypeError, json.JSONDecodeError):
         return True
     if not isinstance(stored, dict):
@@ -247,6 +265,8 @@ def get_profile(profile_id=1):
     _validate_profile_id(profile_id)
     init_db()
 
+    from app.profile_crypto import reveal_profile_mapping
+
     conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row
     field_list = ", ".join(PROFILE_FIELDS)
@@ -258,7 +278,7 @@ def get_profile(profile_id=1):
     if row is None:
         return dict(PROFILE_DEFAULTS)
 
-    return dict(row)
+    return reveal_profile_mapping(row)
 
 
 def profile_exists(profile_id):

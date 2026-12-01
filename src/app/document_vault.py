@@ -3,13 +3,14 @@ import sqlite3
 import hashlib
 import json
 import uuid
-from datetime import datetime
+from datetime import datetime, timezone
 from flask import jsonify, render_template_string, request, send_file
 from app.document_ocr import extract_text
 from app.profile import profile_exists
+from app.runtime_config import ConfiguredDatabase
 
 BASE_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "../.."))
-DB_PATH = os.path.join(BASE_DIR, "formbharat.db")
+DB_PATH = ConfiguredDatabase()
 # Files are stored as uploaded bytes. At-rest encryption is not enabled.
 STORAGE_DIR = os.path.join(BASE_DIR, "documents")
 
@@ -51,8 +52,42 @@ def _documents_table_sql():
             document_reference TEXT NOT NULL,
             processing_status TEXT NOT NULL DEFAULT 'processed',
             file_size INTEGER NOT NULL DEFAULT 0,
-            capture_source TEXT NOT NULL DEFAULT 'file'
+            capture_source TEXT NOT NULL DEFAULT 'file',
+            user_reviewed INTEGER NOT NULL DEFAULT 0,
+            reviewed_at TEXT,
+            reviewed_by_user_id INTEGER,
+            review_profile_id INTEGER,
+            review_file_hash TEXT,
+            review_content_hash TEXT,
+            review_statement TEXT
         )
+    """
+
+
+REVIEW_STATEMENT = (
+    "I have reviewed this document and confirm that the extracted "
+    "information matches the document I uploaded."
+)
+REVIEW_LIMIT = (
+    "This confirmation is only your review. It does not mean the "
+    "document is government-issued or officially verified."
+)
+
+
+def _review_basis(file_hash, extracted_stored):
+    payload = f"{file_hash or ''}\n{extracted_stored or ''}".encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
+
+
+def _clear_review_assignments():
+    return """
+        user_reviewed = 0,
+        reviewed_at = NULL,
+        reviewed_by_user_id = NULL,
+        review_profile_id = NULL,
+        review_file_hash = NULL,
+        review_content_hash = NULL,
+        review_statement = NULL
     """
 
 
@@ -99,6 +134,7 @@ def init_db():
                 "ALTER TABLE documents ADD COLUMN capture_source "
                 "TEXT NOT NULL DEFAULT 'file'"
             )
+        _ensure_review_columns(conn, columns)
 
         rows = conn.execute(
             "SELECT id, document_reference FROM documents ORDER BY id"
@@ -127,6 +163,98 @@ def init_db():
     except Exception:
         conn.rollback()
         raise
+    finally:
+        conn.close()
+
+
+def _ensure_review_columns(conn, columns):
+    additions = (
+        ("user_reviewed", "INTEGER NOT NULL DEFAULT 0"),
+        ("reviewed_at", "TEXT"),
+        ("reviewed_by_user_id", "INTEGER"),
+        ("review_profile_id", "INTEGER"),
+        ("review_file_hash", "TEXT"),
+        ("review_content_hash", "TEXT"),
+        ("review_statement", "TEXT"),
+    )
+    for name, declaration in additions:
+        if name not in columns:
+            conn.execute(
+                f"ALTER TABLE documents ADD COLUMN {name} {declaration}"
+            )
+
+
+def _stored_plaintext_sha256(storage_path):
+    """Hash the bytes a download would return. Unreadable files return None."""
+    stored = _path_inside_storage(storage_path)
+    if stored is None:
+        return None
+    from app.document_encryption import DocumentStorageError, read_bytes
+    try:
+        data = read_bytes(stored)
+    except (DocumentStorageError, OSError):
+        return None
+    if not isinstance(data, (bytes, bytearray)):
+        return None
+    return hashlib.sha256(bytes(data)).hexdigest()
+
+
+def _invalidate_stale_reviews(conn):
+    """Drop a stored review when the file bytes or extracted data no longer match."""
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(documents)")}
+    if "user_reviewed" not in columns:
+        return
+    rows = conn.execute(
+        """
+        SELECT id, file_hash, extracted_data, review_content_hash, storage_path
+        FROM documents
+        WHERE user_reviewed = 1
+        """
+    ).fetchall()
+    now = datetime.now(timezone.utc).replace(tzinfo=None).isoformat()
+    for row in rows:
+        basis = _review_basis(row["file_hash"], row["extracted_data"])
+        actual = _stored_plaintext_sha256(row["storage_path"])
+        bytes_differ = actual is not None and actual != (row["file_hash"] or "")
+        if row["review_content_hash"] == basis and not bytes_differ:
+            continue
+        conn.execute(
+            f"""
+            UPDATE documents
+            SET {_clear_review_assignments()},
+                updated_at = ?
+            WHERE id = ?
+            """,
+            (now, row["id"]),
+        )
+
+
+def _clear_replaced_reviews(conn, profile_id, doc_type, keep_id):
+    now = datetime.now(timezone.utc).replace(tzinfo=None).isoformat()
+    conn.execute(
+        f"""
+        UPDATE documents
+        SET {_clear_review_assignments()},
+            updated_at = ?
+        WHERE profile_id = ? AND doc_type = ? AND id != ? AND user_reviewed = 1
+        """,
+        (now, profile_id, doc_type, keep_id),
+    )
+
+
+def refresh_document_reviews():
+    """Clear stored reviews whose file or extracted content has changed."""
+    if not os.path.exists(DB_PATH):
+        return
+    conn = get_db()
+    try:
+        found = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'documents'"
+        ).fetchone()
+        if found is None:
+            return
+        _invalidate_stale_reviews(conn)
+        conn.commit()
     finally:
         conn.close()
 
@@ -244,6 +372,29 @@ def _query_profile_id():
     return profile_id, None
 
 
+def _referenced_storage_paths(conn):
+    """Real paths already named by a document row."""
+    referenced = set()
+    for row in conn.execute("SELECT storage_path FROM documents"):
+        raw = row["storage_path"]
+        if not raw:
+            continue
+        referenced.add(os.path.normcase(os.path.realpath(raw)))
+    return referenced
+
+
+def _remove_if_unreferenced(path, referenced):
+    """Delete an upload file only when no document row names it."""
+    if not path or not os.path.isfile(path):
+        return
+    if os.path.normcase(os.path.realpath(path)) in referenced:
+        return
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+
+
 def _path_inside_storage(storage_path):
     if not storage_path:
         return None
@@ -344,6 +495,9 @@ def register_document_vault(app):
 
     @app.route("/api/documents/upload", methods=["POST"])
     def upload_document():
+        stored_written = False
+        storage_path = ""
+        temporary_path = ""
         try:
             profile_id = request.form.get("profile_id")
             doc_type = request.form.get("doc_type", "").strip()
@@ -431,6 +585,9 @@ def register_document_vault(app):
             os.makedirs(profile_dir, exist_ok=True)
 
             storage_path = os.path.join(profile_dir, safe_name)
+            temporary_path = os.path.join(
+                profile_dir, f".{uuid.uuid4().hex}.{safe_name}.upload"
+            )
 
             from app.document_encryption import (
                 DocumentStorageError,
@@ -443,14 +600,14 @@ def register_document_vault(app):
             except DocumentStorageError as error:
                 return jsonify({"success": False, "error": str(error)}), 400
 
-            with open(storage_path, "wb") as handle:
+            with open(temporary_path, "wb") as handle:
                 handle.write(stored_bytes)
 
             extracted_text = ""
             structured_data = build_extracted_data("")
             processing_status = "processed"
             try:
-                plain_text = read_for_ocr(storage_path, extract_text) or ""
+                plain_text = read_for_ocr(temporary_path, extract_text) or ""
                 structured_data = build_extracted_data(plain_text)
                 extracted_text = protect_text(plain_text)
                 stored_structured = protect_text(
@@ -466,7 +623,7 @@ def register_document_vault(app):
                 stored_structured = "{}"
                 processing_status = "failed"
 
-            now = datetime.utcnow().isoformat()
+            now = datetime.now(timezone.utc).replace(tzinfo=None).isoformat()
 
             conn = get_db()
 
@@ -479,8 +636,10 @@ def register_document_vault(app):
             ).fetchone()
 
             if existing:
+                referenced = _referenced_storage_paths(conn)
                 conn.close()
-                os.remove(storage_path)
+                _remove_if_unreferenced(temporary_path, referenced)
+                temporary_path = ""
 
                 return jsonify({
                     "success": True,
@@ -498,6 +657,16 @@ def register_document_vault(app):
                 (profile_id, doc_type)
             ).fetchone()
             document_version = version_row["latest_version"] + 1
+            referenced = _referenced_storage_paths(conn)
+            if (
+                os.path.isfile(storage_path)
+                and os.path.normcase(os.path.realpath(storage_path)) in referenced
+            ):
+                _remove_if_unreferenced(temporary_path, referenced)
+            else:
+                os.replace(temporary_path, storage_path)
+                stored_written = True
+            temporary_path = ""
             document_reference = _generate_document_reference(conn)
 
             cursor = conn.execute(
@@ -545,10 +714,17 @@ def register_document_vault(app):
 
             if document_version > 1:
                 _clear_verified_profile(conn, profile_id)
+                _clear_replaced_reviews(
+                    conn, profile_id, doc_type, cursor.lastrowid
+                )
 
             conn.commit()
+            stored_written = False
             document_id = cursor.lastrowid
             conn.close()
+            from app.profile_document_verification import reverify_profile_documents
+
+            reverify_profile_documents(profile_id)
 
             return jsonify({
                 "success": True,
@@ -564,6 +740,24 @@ def register_document_vault(app):
             })
 
         except Exception:
+            referenced = None
+            try:
+                check = get_db()
+                try:
+                    referenced = _referenced_storage_paths(check)
+                finally:
+                    check.close()
+            except Exception:
+                referenced = None
+            if temporary_path and referenced is not None:
+                _remove_if_unreferenced(temporary_path, referenced)
+            elif temporary_path:
+                try:
+                    os.remove(temporary_path)
+                except OSError:
+                    pass
+            if stored_written and referenced is not None:
+                _remove_if_unreferenced(storage_path, referenced)
             return jsonify({
                 "success": False,
                 "error": "Request could not be completed"
@@ -583,6 +777,8 @@ def register_document_vault(app):
             return denied
         try:
             conn = get_db()
+            _invalidate_stale_reviews(conn)
+            conn.commit()
 
             rows = conn.execute(
                 """
@@ -602,7 +798,12 @@ def register_document_vault(app):
                     document_reference,
                     processing_status,
                     file_size,
-                    capture_source
+                    capture_source,
+                    user_reviewed,
+                    reviewed_at,
+                    reviewed_by_user_id,
+                    review_profile_id,
+                    review_statement
                 FROM documents
                 WHERE profile_id = ?
                 ORDER BY id DESC
@@ -618,6 +819,9 @@ def register_document_vault(app):
                 item = dict(row)
                 item["extracted_text"] = reveal_text(item.get("extracted_text"))
                 item["extracted_data"] = reveal_text(item.get("extracted_data"))
+                item["user_reviewed"] = bool(item.get("user_reviewed"))
+                item["government_verified"] = False
+                item["review_meaning"] = "user_reviewed_not_government_verified"
                 documents.append(item)
 
             return jsonify({
@@ -679,12 +883,15 @@ def register_document_vault(app):
                     "error": "Stored file could not be read"
                 }), 404
 
-            return send_file(
+            response = send_file(
                 BytesIO(payload),
                 as_attachment=False,
                 download_name=os.path.basename(row["original_filename"] or "document"),
                 mimetype=row["mime_type"] or None,
             )
+            response.headers["X-Content-Type-Options"] = "nosniff"
+            response.headers["Cache-Control"] = "no-store"
+            return response
 
         except Exception:
             return jsonify({
@@ -733,6 +940,9 @@ def register_document_vault(app):
 
             conn.commit()
             conn.close()
+            from app.profile_document_verification import reverify_profile_documents
+
+            reverify_profile_documents(profile_id)
 
             return jsonify({
                 "success": True,
@@ -745,8 +955,154 @@ def register_document_vault(app):
                 "error": "Request could not be completed"
             }), 500
 
+    @app.route("/api/documents/<int:document_id>/review", methods=["POST"])
+    def confirm_document_review(document_id):
+        return _review_response(document_id, confirm=True)
+
+    @app.route("/api/documents/<int:document_id>/review/revoke", methods=["POST"])
+    def revoke_document_review(document_id):
+        return _review_response(document_id, confirm=False)
 
     print("Document Vault registered successfully.")
+
+
+def _review_payload(body):
+    if not isinstance(body, dict):
+        return None, (
+            jsonify({"success": False, "error": "profile_id is required"}),
+            400,
+        )
+    raw = body.get("profile_id")
+    try:
+        profile_id = int(raw)
+    except (TypeError, ValueError):
+        return None, (
+            jsonify({
+                "success": False,
+                "error": "profile_id must refer to an existing valid profile",
+            }),
+            400,
+        )
+    return profile_id, None
+
+
+def _review_response(document_id, confirm):
+    from app.ownership import current_user_id, guard_response
+
+    body = request.get_json(silent=True)
+    profile_id, error = _review_payload(body)
+    if error is not None:
+        return error
+    denied = guard_response(profile_id)
+    if denied is not None:
+        return denied
+    user_id = current_user_id()
+    if user_id is None:
+        return jsonify({
+            "success": False,
+            "error": "Login is required to access a profile slot.",
+        }), 403
+    if confirm:
+        if body.get("confirm") is not True:
+            return jsonify({
+                "success": False,
+                "error": "Review confirmation must be explicit",
+            }), 400
+        if body.get("statement") != REVIEW_STATEMENT:
+            return jsonify({
+                "success": False,
+                "error": "Review statement does not match",
+                "government_verified": False,
+            }), 400
+    try:
+        conn = get_db()
+        _invalidate_stale_reviews(conn)
+        row = conn.execute(
+            """
+            SELECT id, profile_id, file_hash, extracted_data, verified
+            FROM documents
+            WHERE id = ? AND profile_id = ?
+            """,
+            (document_id, profile_id),
+        ).fetchone()
+        if row is None:
+            conn.close()
+            return jsonify({
+                "success": False,
+                "error": "Document not found",
+            }), 404
+        now = datetime.now(timezone.utc).replace(tzinfo=None).isoformat()
+        if confirm:
+            basis = _review_basis(row["file_hash"], row["extracted_data"])
+            conn.execute(
+                """
+                UPDATE documents
+                SET user_reviewed = 1,
+                    reviewed_at = ?,
+                    reviewed_by_user_id = ?,
+                    review_profile_id = ?,
+                    review_file_hash = ?,
+                    review_content_hash = ?,
+                    review_statement = ?,
+                    updated_at = ?,
+                    verified = ?
+                WHERE id = ? AND profile_id = ?
+                """,
+                (
+                    now,
+                    user_id,
+                    profile_id,
+                    row["file_hash"],
+                    basis,
+                    REVIEW_STATEMENT,
+                    now,
+                    row["verified"],
+                    document_id,
+                    profile_id,
+                ),
+            )
+        else:
+            conn.execute(
+                f"""
+                UPDATE documents
+                SET {_clear_review_assignments()},
+                    updated_at = ?,
+                    verified = ?
+                WHERE id = ? AND profile_id = ?
+                """,
+                (now, row["verified"], document_id, profile_id),
+            )
+        conn.commit()
+        saved = conn.execute(
+            """
+            SELECT verified, user_reviewed, reviewed_at, reviewed_by_user_id,
+                   review_profile_id, review_statement
+            FROM documents
+            WHERE id = ? AND profile_id = ?
+            """,
+            (document_id, profile_id),
+        ).fetchone()
+        conn.close()
+        return jsonify({
+            "success": True,
+            "document_id": document_id,
+            "profile_id": profile_id,
+            "verified": saved["verified"],
+            "user_reviewed": bool(saved["user_reviewed"]),
+            "reviewed_at": saved["reviewed_at"],
+            "reviewed_by_user_id": saved["reviewed_by_user_id"],
+            "review_profile_id": saved["review_profile_id"],
+            "review_statement": saved["review_statement"] or "",
+            "government_verified": False,
+            "official_verification": False,
+            "review_meaning": "user_reviewed_not_government_verified",
+            "message": REVIEW_LIMIT,
+        })
+    except Exception:
+        return jsonify({
+            "success": False,
+            "error": "Request could not be completed",
+        }), 500
 DOCUMENT_VAULT_PAGE = """
 <!doctype html>
 <html><head>
@@ -792,7 +1148,8 @@ function showPreview(input, source){
 document.getElementById('file').onchange=e=>showPreview(e.target,'file');
 document.getElementById('camera').onchange=e=>showPreview(e.target,'camera');
 async function loadDocuments(){
- const id=document.getElementById('profile_id').value||1;
+ const id=document.getElementById('profile_id').value;
+ if(!id){msg.textContent='Login is required to access a profile.';return;}
  const r=await fetch('/api/documents/'+encodeURIComponent(id)),d=await r.json();
  docs.replaceChildren();
  if(!d.success){docs.textContent='Error: '+(d.error||'Could not load documents.');return}
@@ -811,6 +1168,36 @@ async function loadDocuments(){
   block.appendChild(document.createTextNode('Verified: '+(item.verified ? 'yes' : 'no')));
   block.appendChild(document.createElement('br'));
   block.appendChild(document.createTextNode('Processing: '+(item.processing_status||'unknown')+'. OCR is not verification.'));
+  block.appendChild(document.createElement('br'));
+  block.appendChild(document.createTextNode(item.user_reviewed
+    ? 'Your review: confirmed at '+(item.reviewed_at||'')+' by account '+(item.reviewed_by_user_id||'')+' for profile '+(item.review_profile_id||'')+'.'
+    : 'Your review: not confirmed.'));
+  block.appendChild(document.createElement('br'));
+  block.appendChild(document.createTextNode('This confirmation is only your review. It does not mean the document is government-issued or officially verified.'));
+  block.appendChild(document.createElement('br'));
+  const statement='I have reviewed this document and confirm that the extracted information matches the document I uploaded.';
+  if(item.user_reviewed){
+    const revoke=document.createElement('button');
+    revoke.type='button';
+    revoke.textContent='Revoke review';
+    revoke.onclick=function(){revokeReview(item.id);};
+    block.appendChild(revoke);
+  }else{
+    const label=document.createElement('label');
+    const box=document.createElement('input');
+    box.type='checkbox';
+    label.appendChild(box);
+    label.appendChild(document.createTextNode(' '+statement));
+    block.appendChild(label);
+    const confirm=document.createElement('button');
+    confirm.type='button';
+    confirm.textContent='Confirm review';
+    confirm.onclick=function(){
+      if(!box.checked){msg.textContent='Review confirmation must be explicit';return;}
+      confirmReview(item.id, statement);
+    };
+    block.appendChild(confirm);
+  }
   block.appendChild(document.createElement('br'));
   let readData={};
   try{readData=JSON.parse(item.extracted_data||'{}');}catch(error){readData={};}
@@ -841,15 +1228,43 @@ async function loadDocuments(){
   docs.appendChild(block);
  });
 }
+async function confirmReview(id, statement){
+ const profileId=document.getElementById('profile_id').value;
+ if(!profileId){msg.textContent='Login is required to access a profile.';return;}
+ const headers=await csrfHeaders();
+ headers['Content-Type']='application/json';
+ const r=await fetch('/api/documents/'+encodeURIComponent(id)+'/review',{
+  method:'POST', headers,
+  body:JSON.stringify({profile_id:Number(profileId), confirm:true, statement:statement})
+ });
+ const d=await r.json();
+ msg.textContent=d.message||d.error||'';
+ loadDocuments();
+}
+async function revokeReview(id){
+ const profileId=document.getElementById('profile_id').value;
+ if(!profileId){msg.textContent='Login is required to access a profile.';return;}
+ const headers=await csrfHeaders();
+ headers['Content-Type']='application/json';
+ const r=await fetch('/api/documents/'+encodeURIComponent(id)+'/review/revoke',{
+  method:'POST', headers,
+  body:JSON.stringify({profile_id:Number(profileId)})
+ });
+ const d=await r.json();
+ msg.textContent=d.message||d.error||'';
+ loadDocuments();
+}
 async function deleteDocument(id){
  if(!confirm('Delete this document?'))return;
- const profileId=document.getElementById('profile_id').value||1;
+ const profileId=document.getElementById('profile_id').value;
+ if(!profileId){msg.textContent='Login is required to access a profile.';return;}
  const headers=await csrfHeaders();
  const r=await fetch('/api/documents/'+encodeURIComponent(id)+'?profile_id='+encodeURIComponent(profileId),{method:'DELETE',headers}),d=await r.json();
  msg.textContent=d.message||d.error;loadDocuments();
 }
 document.getElementById('uploadForm').onsubmit=async e=>{
  e.preventDefault();msg.textContent='Uploading...';
+ if(!document.getElementById('profile_id').value){msg.textContent='Login is required to access a profile.';return;}
  const f=new FormData();
  f.append('profile_id',document.getElementById('profile_id').value);
  f.append('doc_type',document.getElementById('doc_type').value);
@@ -871,7 +1286,7 @@ def register_document_vault_ui(app):
     def document_vault_page():
         from app.ownership import SlotAccessError, current_user_id, owned_slot_for_session
 
-        profile_slot = 1
+        profile_slot = ""
         if current_user_id() is not None:
             try:
                 profile_slot = owned_slot_for_session()

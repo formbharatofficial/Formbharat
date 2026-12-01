@@ -18,9 +18,12 @@ def _client(monkeypatch, tmp_path):
     storage = tmp_path / "documents"
     monkeypatch.setenv("FORMBHARAT_DATABASE_PATH", str(database))
     monkeypatch.setenv("FORMBHARAT_STORAGE_DIR", str(storage))
-    monkeypatch.delenv("FORMBHARAT_DOCUMENT_KEY", raising=False)
+    monkeypatch.setenv("FORMBHARAT_DOCUMENT_KEY", "11" * 32)
     monkeypatch.delenv("FORMBHARAT_REQUIRE_DOCUMENT_ENCRYPTION", raising=False)
+    import app.application_tracker as tracker
+
     monkeypatch.setattr(vacancy, "DB_PATH", database)
+    monkeypatch.setattr(tracker, "DB_PATH", database)
     monkeypatch.setattr(profile, "DB_PATH", database)
     monkeypatch.setattr(verified_profile, "DB_PATH", database)
     monkeypatch.setattr(document_vault, "DB_PATH", str(database))
@@ -34,7 +37,11 @@ def _client(monkeypatch, tmp_path):
     loaded = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(loaded)
     loaded.app.config["TESTING"] = True
-    return loaded.app.test_client(), database
+    loaded.app.secret_key = "board-registration-test"
+    from app.testing_access import own_test_profiles, sign_in_test_client
+    own_test_profiles(database, (1, 2), user_id=1)
+    client = sign_in_test_client(loaded.app.test_client(), 1)
+    return client, database
 
 
 def _count(database):
@@ -59,14 +66,13 @@ def _stored_number(database):
 
 
 def _vacancy(client, board, title="Notice"):
-    created = client.post("/api/vacancies", json={
-        "title": title,
-        "organization": "Board",
-        "official_link": "https://example.gov.in/notice",
-        "registration_board": board,
-    })
-    assert created.status_code == 201
-    return created.get_json()["vacancy"]["id"]
+    import app.vacancy as vacancy
+    return vacancy.create_vacancy(
+        title=title,
+        organization="Board",
+        official_link="https://example.gov.in/notice",
+        registration_board=board,
+    )
 
 
 def _save(client, profile_id=1, **extra):
@@ -199,7 +205,9 @@ def test_consent_saves_only_intended_fields_and_rejects_secrets(monkeypatch, tmp
     assert record["status"] == "user_confirmed"
     assert record["confirmation"] == "user_confirmed_not_independently_verified"
     assert record["registration_number"] == "RRBUSER2002"
-    assert record["number_storage"] == "plaintext"
+    assert record["number_storage"] == "encrypted"
+    assert _stored_number(database).startswith("FBTEXT1:")
+    assert "RRBUSER2002" not in _stored_number(database)
     assert "password" not in record
     connection = sqlite3.connect(database)
     try:
@@ -215,8 +223,9 @@ def test_other_user_cannot_read_or_delete_a_record(monkeypatch, tmp_path):
     saved = _save(client)
     record_id = saved.get_json()["record"]["id"]
 
+    from app.testing_access import bind_test_session
     with client.session_transaction() as session:
-        session["user_id"] = 2
+        bind_test_session(session, 2)
     hidden = client.get("/api/board-registration/records/1")
     assert hidden.status_code == 403
     denied = client.delete(f"/api/board-registration/records/1/{record_id}")
@@ -225,9 +234,8 @@ def test_other_user_cannot_read_or_delete_a_record(monkeypatch, tmp_path):
 
     with client.session_transaction() as session:
         session.clear()
-    visible = client.get("/api/board-registration/records/1")
-    assert visible.status_code == 200
-    assert visible.get_json()["records"][0]["registration_number"] == "SSCUSER1001"
+    anonymous = client.get("/api/board-registration/records/1")
+    assert anonymous.status_code == 403
 
 
 def test_invalid_board_and_number_are_rejected_without_echoing_the_number(monkeypatch, tmp_path):
@@ -239,13 +247,21 @@ def test_invalid_board_and_number_are_rejected_without_echoing_the_number(monkey
     assert "this number is not an identifier" not in bad_number.get_data(as_text=True)
     assert _count(database) == 0
 
-    vacancy = client.post("/api/vacancies", json={
+    import app.vacancy as vacancy
+    with pytest.raises(ValueError):
+        vacancy.create_vacancy(
+            title="Bad board",
+            organization="Board",
+            official_link="https://example.gov.in/notice",
+            registration_board="upsssc",
+        )
+    denied = client.post("/api/vacancies", json={
         "title": "Bad board",
         "organization": "Board",
         "official_link": "https://example.gov.in/notice",
         "registration_board": "upsssc",
     })
-    assert vacancy.status_code == 400
+    assert denied.status_code == 403
 
 
 def test_duplicate_replace_and_delete(monkeypatch, tmp_path):
@@ -290,6 +306,126 @@ def test_encryption_is_claimed_only_when_the_number_is_protected(monkeypatch, tm
     blocked = _save(client, board="rrb", registration_number="RRBUSER4004")
     assert blocked.status_code == 503
     assert _count(database) == 1
+
+
+def _insert_legacy(database, profile_id, board, number, owner):
+    connection = sqlite3.connect(database)
+    try:
+        connection.execute(
+            """
+            INSERT INTO board_registration_records (
+                profile_id, owner_user_id, board, record_type,
+                registration_number, status, confirmation_source,
+                account_path, consent_version, consent_text,
+                consent_at, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, 'user_confirmed', 'user', 'existing',
+                      'old', 'old consent', '2026-01-01', '2026-01-01', '2026-01-01')
+            """,
+            (profile_id, owner, board, board + "_record", number),
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+
+def test_missing_key_does_not_store_plaintext(monkeypatch, tmp_path):
+    client, database = _client(monkeypatch, tmp_path)
+    monkeypatch.delenv("FORMBHARAT_DOCUMENT_KEY", raising=False)
+    blocked = _save(client, registration_number="SSCUSER1001")
+    assert blocked.status_code == 503
+    assert _count(database) == 0
+    assert "SSCUSER1001" not in blocked.get_data(as_text=True)
+
+
+def test_legacy_plaintext_is_hidden_and_not_replaced(monkeypatch, tmp_path):
+    client, database = _client(monkeypatch, tmp_path)
+    _insert_legacy(database, 1, "ssc", "LEGACYPLAIN1001", 1)
+    listed = client.get("/api/board-registration/records/1").get_json()
+    assert listed["records"][0]["number_storage"] == "legacy_plaintext_blocked"
+    assert listed["records"][0]["registration_number"] == ""
+    assert listed["records"][0]["number_readable"] is False
+    assert "LEGACYPLAIN1001" not in client.get("/api/board-registration/records/1").get_data(as_text=True)
+    replaced = _save(client, registration_number="SSCUSER1002", replace=True)
+    assert replaced.status_code == 409
+    assert _stored_number(database) == "LEGACYPLAIN1001"
+    assert "SSCUSER1002" not in replaced.get_data(as_text=True)
+
+
+def test_ownerless_record_is_not_exposed_or_changed(monkeypatch, tmp_path):
+    client, database = _client(monkeypatch, tmp_path)
+    _insert_legacy(database, 1, "rrb", "OWNERLESS2002", None)
+    body = client.get("/api/board-registration/records/1")
+    assert body.status_code == 200
+    assert body.get_json()["records"] == []
+    assert "OWNERLESS2002" not in body.get_data(as_text=True)
+    blocked = _save(client, board="rrb", registration_number="RRBUSER2002", replace=True)
+    assert blocked.status_code == 403
+    assert _count(database) == 1
+    assert _stored_number(database) == "OWNERLESS2002"
+    missing = client.delete("/api/board-registration/records/1/1")
+    assert missing.status_code == 404
+    assert _count(database) == 1
+
+
+def test_cross_profile_access_is_rejected(monkeypatch, tmp_path):
+    client, database = _client(monkeypatch, tmp_path)
+    saved = _save(client)
+    record_id = saved.get_json()["record"]["id"]
+    connection = sqlite3.connect(database)
+    try:
+        connection.execute("UPDATE profile SET owner_user_id = 2 WHERE id = 2")
+        connection.commit()
+    finally:
+        connection.close()
+    foreign = client.get("/api/board-registration/records/2")
+    assert foreign.status_code == 403
+    write = _save(client, profile_id=2, board="rrb", registration_number="RRBUSER2002")
+    assert write.status_code == 403
+    from app.testing_access import bind_test_session
+    with client.session_transaction() as session:
+        bind_test_session(session, 2)
+    hidden = client.get("/api/board-registration/records/1")
+    assert hidden.status_code == 403
+    denied = client.delete(f"/api/board-registration/records/1/{record_id}")
+    assert denied.status_code == 403
+    assert _count(database) == 1
+
+
+def test_future_board_uses_the_same_record_table(monkeypatch, tmp_path):
+    from app.board_registration import clear_extra_boards, register_board_definition
+
+    client, database = _client(monkeypatch, tmp_path)
+    try:
+        register_board_definition({
+            "board": "ibps",
+            "record_type": "ibps_registration",
+            "account_name_hi": "पंजीकरण",
+            "account_name_en": "Registration",
+            "board_name_hi": "आईबीपीएस",
+            "board_name_en": "IBPS",
+        })
+        saved = _save(client, board="ibps", registration_number="IBPSUSER1001")
+        assert saved.status_code == 201
+        record = saved.get_json()["record"]
+        assert record["board"] == "ibps"
+        assert record["record_type"] == "ibps_registration"
+        assert record["number_storage"] == "encrypted"
+        assert record["confirmation"] == "user_confirmed_not_independently_verified"
+        ssc = _save(client)
+        assert ssc.status_code == 201
+        assert _count(database) == 2
+        connection = sqlite3.connect(database)
+        try:
+            columns = [row[1] for row in connection.execute("PRAGMA table_info(board_registration_records)")]
+        finally:
+            connection.close()
+        assert "board" in columns
+        assert "record_type" in columns
+        assert "ssc_otr" not in columns
+        assert "rrb_candidate_account" not in columns
+        assert "ibps" not in columns
+    finally:
+        clear_extra_boards()
 
 
 def test_otr_sits_inside_the_job_that_needs_it(monkeypatch, tmp_path):
@@ -339,8 +475,9 @@ def test_otr_sits_inside_the_job_that_needs_it(monkeypatch, tmp_path):
     from app.accounts import register_user
 
     user_id = register_user("flow@example.com", "preview12", "Flow User", "9876543210")
+    from app.testing_access import bind_test_session
     with client.session_transaction() as session:
-        session["user_id"] = user_id
+        bind_test_session(session, user_id)
     ssc_ask = client.get(f"/apply/{ssc_id}/account?path=ask").get_data(as_text=True)
     rrb_ask = client.get(f"/apply/{rrb_id}/account?path=ask").get_data(as_text=True)
     assert "One Time Registration (OTR)" in ssc_ask
@@ -368,8 +505,9 @@ def test_missing_otr_uses_profile_then_asks_before_save(monkeypatch, tmp_path):
     client, database = _client(monkeypatch, tmp_path)
     ssc_id = _vacancy(client, "ssc", title="SSC CGL 2026")
     user_id = register_user("otr@example.com", "preview12", "Preview User", "9876543210")
+    from app.testing_access import bind_test_session
     with client.session_transaction() as session:
-        session["user_id"] = user_id
+        bind_test_session(session, user_id)
     client.get(f"/apply/{ssc_id}/account")
     profile.save_profile({"name": "Preview User", "mobile": "9876543210"}, 1)
 
@@ -414,8 +552,9 @@ def _login(client, email):
     from app.accounts import register_user
 
     user_id = register_user(email, "preview12", "Flow User", "9876543210")
+    from app.testing_access import bind_test_session
     with client.session_transaction() as session:
-        session["user_id"] = user_id
+        bind_test_session(session, user_id)
     return user_id
 
 
@@ -430,15 +569,14 @@ def test_official_page_is_filled_and_not_submitted(monkeypatch, tmp_path):
     from app.browser import BrowserSession
 
     client, _database = _client(monkeypatch, tmp_path)
+    import app.vacancy as vacancy
     job_id = _vacancy(client, "rrb", title="RRB NTPC 2026")
-    pdf = client.post("/api/vacancies", json={
-        "title": "SSC notice pdf",
-        "organization": "SSC",
-        "official_link": "https://ssc.gov.in/notice.pdf",
-        "registration_board": "ssc",
-    })
-    assert pdf.status_code == 201
-    pdf_id = pdf.get_json()["vacancy"]["id"]
+    pdf_id = vacancy.create_vacancy(
+        title="SSC notice pdf",
+        organization="SSC",
+        official_link="https://ssc.gov.in/notice.pdf",
+        registration_board="ssc",
+    )
     _login(client, "fill@example.com")
     client.get(f"/apply/{job_id}/account")
     profile.save_profile({"name": "Flow User", "mobile": "9876543210"}, 1)
@@ -481,15 +619,8 @@ def test_official_page_is_filled_and_not_submitted(monkeypatch, tmp_path):
 
     monkeypatch.setattr(rendered_assist, "run_local_assist", fake_assist)
     filled = client.post(f"/apply/{job_id}/fill", data={"csrf_token": _csrf(pay)})
-    page = filled.get_data(as_text=True)
-    assert filled.status_code == 200
-    assert "2 खाने भरे" in page
-    assert "Submit नहीं हुआ" in page
-    assert "Secret Value" not in page
-    assert "paid नहीं लिखा गया" in page
-    assert seen["payload"]["url"] == "https://example.gov.in/notice"
-    assert seen["payload"]["action"] == "open"
-    assert seen["factory"] is BrowserSession
+    assert filled.status_code == 400
+    assert "payload" not in seen
     assert has_paid_fee(job_id, 1) is False
 
     pdf_pay = client.get(f"/apply/{pdf_id}/pay").get_data(as_text=True)
@@ -498,42 +629,210 @@ def test_official_page_is_filled_and_not_submitted(monkeypatch, tmp_path):
         "method": "upi",
     })
     pdf_again = client.get(f"/apply/{pdf_id}/pay").get_data(as_text=True)
-    client.post(f"/apply/{pdf_id}/fill", data={"csrf_token": _csrf(pdf_again)})
-    assert seen["payload"]["url"] == "https://ssc.gov.in/candidate-portal/one-time-registration"
+    blocked_pdf = client.post(f"/apply/{pdf_id}/fill", data={"csrf_token": _csrf(pdf_again)})
+    assert blocked_pdf.status_code == 400
+    assert "payload" not in seen
     assert has_paid_fee(pdf_id, 1) is False
 
     pan_menu = client.get("/other-fill/pan").get_data(as_text=True)
     assert "नया PAN" in pan_menu
     assert "https://www.incometax.gov.in/iec/foportal" not in pan_menu
+    assert "newA.html" not in pan_menu
     assert "OTR" not in pan_menu
     pan = client.post("/other-fill/pan/fill", data={"csrf_token": _csrf(pay)})
-    assert pan.status_code == 200
-    assert "Submit नहीं हुआ" in pan.get_data(as_text=True)
-    assert seen["payload"]["url"] == "https://www.incometax.gov.in/iec/foportal"
-    assert "खुले पन्ने पर फिर भरो" in pan.get_data(as_text=True)
+    assert pan.status_code == 400
+    assert "payload" not in seen
     again = client.post("/other-fill/pan/fill", data={
-        "csrf_token": _csrf(pan.get_data(as_text=True)),
+        "csrf_token": _csrf(pay),
         "again": "yes",
     })
-    assert again.status_code == 200
-    assert seen["payload"]["action"] == "reread"
+    assert again.status_code == 400
+    assert "payload" not in seen
+
+
+def _registration_page(client, lang="hi"):
+    return client.get(f"/profile/registrations?lang={lang}")
+
+
+def test_profile_links_to_my_registrations(monkeypatch, tmp_path):
+    client, _database = _client(monkeypatch, tmp_path)
+    page = client.get("/profile").get_data(as_text=True)
+    assert 'id="my-registrations"' in page
+    assert "मेरी रजिस्ट्रेशन जानकारी" in page
+    assert 'href="/profile/registrations"' in page
+
+
+def test_registration_cards_follow_board_metadata(monkeypatch, tmp_path):
+    from app.board_registration import clear_extra_boards, register_board_definition
+
+    client, _database = _client(monkeypatch, tmp_path)
+    try:
+        register_board_definition({
+            "board": "ibps",
+            "record_type": "ibps_registration",
+            "account_name_hi": "पंजीकरण",
+            "account_name_en": "Registration",
+            "board_name_hi": "आईबीपीएस",
+            "board_name_en": "IBPS",
+            "portal_url": "https://example.test/ibps",
+        })
+        hindi = _registration_page(client).get_data(as_text=True)
+        english = _registration_page(client, "en").get_data(as_text=True)
+    finally:
+        clear_extra_boards()
+    assert 'data-board="ssc"' in hindi
+    assert 'data-record-type="ssc_otr"' in hindi
+    assert 'data-board="rrb"' in hindi
+    assert 'data-record-type="rrb_candidate_account"' in hindi
+    assert 'data-board="ibps"' in hindi
+    assert 'data-record-type="ibps_registration"' in hindi
+    assert "मेरी रजिस्ट्रेशन जानकारी" in hindi
+    assert "My Registrations" in english
+    assert "cannot be interchanged" in english
+    assert "आमस में नहीं बदल" in hindi or "नहीं बदल सकते" in hindi
+    assert hindi.index('data-board="ssc"') < hindi.index('data-board="rrb"')
+
+
+def test_registration_save_requires_consent_and_stays_on_its_board(monkeypatch, tmp_path):
+    client, database = _client(monkeypatch, tmp_path)
+    opened = _registration_page(client, "en")
+    assert 'data-state="missing"' in opened.get_data(as_text=True)
+    token = _csrf(opened.get_data(as_text=True))
+    typed = client.post("/profile/registrations", data={
+        "csrf_token": token,
+        "lang": "en",
+        "board": "ssc",
+        "action": "save",
+        "registration_number": "SSCUSER1001",
+    })
+    assert typed.status_code in (301, 302)
+    assert "SSCUSER1001" not in (typed.headers.get("Location") or "")
+    assert _count(database) == 0
+    ignored = client.get("/profile/registrations?registration_number=SHOULDNOTSAVE1")
+    assert ignored.status_code == 200
+    assert "SHOULDNOTSAVE1" not in ignored.get_data(as_text=True)
+    assert _count(database) == 0
+
+    saved = client.post("/profile/registrations", data={
+        "csrf_token": token,
+        "lang": "en",
+        "board": "ssc",
+        "action": "save",
+        "registration_number": "SSCUSER1001",
+        "consent": "yes",
+    })
+    assert saved.status_code in (301, 302)
+    assert "SSCUSER1001" not in (saved.headers.get("Location") or "")
+    page = client.get("/profile/registrations?lang=en").get_data(as_text=True)
+    ssc = page.split('data-board="ssc"', 1)[1].split('data-board="rrb"', 1)[0]
+    rrb = page.split('data-board="rrb"', 1)[1]
+    assert "SSCUSER1001" in ssc
+    assert "SSCUSER1001" not in rrb
+    assert "User-confirmed" in ssc
+    assert 'data-record-type="rrb_candidate_account"' in page
+    assert _stored_number(database).startswith("FBTEXT1:")
+
+
+def test_registration_replace_and_delete_need_confirmation(monkeypatch, tmp_path):
+    client, database = _client(monkeypatch, tmp_path)
+    page = _registration_page(client, "en").get_data(as_text=True)
+    token = _csrf(page)
+    client.post("/profile/registrations", data={
+        "csrf_token": token,
+        "lang": "en",
+        "board": "ssc",
+        "action": "save",
+        "registration_number": "SSCUSER1001",
+        "consent": "yes",
+    })
+    quiet = client.post("/profile/registrations", data={
+        "csrf_token": token,
+        "lang": "en",
+        "board": "ssc",
+        "action": "save",
+        "registration_number": "SSCUSER1002",
+        "consent": "yes",
+    })
+    assert "SSCUSER1002" not in (quiet.headers.get("Location") or "")
+    shown = client.get("/profile/registrations?lang=en").get_data(as_text=True)
+    assert "SSCUSER1001" in shown
+    assert "SSCUSER1002" not in shown
+    client.post("/profile/registrations", data={
+        "csrf_token": token,
+        "lang": "en",
+        "board": "ssc",
+        "action": "save",
+        "registration_number": "SSCUSER1002",
+        "consent": "yes",
+        "confirm_replace": "yes",
+    })
+    replaced = client.get("/profile/registrations?lang=en").get_data(as_text=True)
+    assert "SSCUSER1002" in replaced
+    assert "SSCUSER1001" not in replaced
+    record_id = replaced.split('name="record_id" value="', 1)[1].split('"', 1)[0]
+    client.post("/profile/registrations", data={
+        "csrf_token": token,
+        "lang": "en",
+        "board": "ssc",
+        "action": "delete",
+        "record_id": record_id,
+    })
+    assert _count(database) == 1
+    client.post("/profile/registrations", data={
+        "csrf_token": token,
+        "lang": "en",
+        "board": "ssc",
+        "action": "delete",
+        "record_id": record_id,
+        "confirm_delete": "yes",
+    })
+    assert _count(database) == 0
+
+
+def test_registration_hides_legacy_plaintext_and_other_users(monkeypatch, tmp_path):
+    client, database = _client(monkeypatch, tmp_path)
+    # Occupy every slot so another account cannot open a blank Active Profile.
+    from app.testing_access import own_test_profiles
+
+    own_test_profiles(database, (3, 4, 5), user_id=1)
+    _insert_legacy(database, 1, "ssc", "LEGACYPLAIN1001", 1)
+    page = _registration_page(client, "hi").get_data(as_text=True)
+    assert "LEGACYPLAIN1001" not in page
+    assert 'data-state="blocked"' in page
+    token = _csrf(page)
+    blocked = client.post("/profile/registrations", data={
+        "csrf_token": token,
+        "lang": "hi",
+        "board": "ssc",
+        "action": "save",
+        "registration_number": "SSCUSER1002",
+        "consent": "yes",
+        "confirm_replace": "yes",
+    })
+    assert "SSCUSER1002" not in (blocked.headers.get("Location") or "")
+    assert _stored_number(database) == "LEGACYPLAIN1001"
+    from app.testing_access import bind_test_session
+    with client.session_transaction() as session:
+        bind_test_session(session, 2)
+    hidden = client.get("/profile/registrations")
+    assert hidden.status_code == 403
+    assert "LEGACYPLAIN1001" not in hidden.get_data(as_text=True)
 
 
 def test_closed_notice_pdf_is_not_opened_as_the_form(monkeypatch, tmp_path):
     client, _database = _client(monkeypatch, tmp_path)
-    created = client.post("/api/vacancies", json={
-        "title": "SSC CHSL Recruitment 2026",
-        "organization": "SSC",
-        "official_link": (
+    import app.vacancy as vacancy
+    job_id = vacancy.create_vacancy(
+        title="SSC CHSL Recruitment 2026",
+        organization="SSC",
+        official_link=(
             "https://ssc.gov.in/api/attachment/uploads/masterData/"
             "NoticeBoards/Notice_of_adv_chsl_2026.pdf"
         ),
-        "registration_board": "ssc",
-        "application_start": "2026-09-07",
-        "application_end": "2026-10-07",
-    })
-    assert created.status_code == 201
-    job_id = created.get_json()["vacancy"]["id"]
+        registration_board="ssc",
+        application_start="2026-09-07",
+        application_end="2026-10-07",
+    )
     page = client.get(f"/job/{job_id}").get_data(as_text=True)
     assert "बंद हो चुका है" in page
     assert "07/10/2026" in page

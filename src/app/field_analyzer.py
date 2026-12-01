@@ -128,8 +128,20 @@ class FieldAnalyzer:
             item = dict(field)
             if str(item.get("type", "")).lower() == "file":
                 purpose, confidence = "document_requirement", "high"
+                item["shared_understanding"] = {"decides": False, "concept": "file"}
             else:
                 purpose, confidence = self._purpose(self._tokens(item))
+                from app.field_understanding import understand_field
+
+                understood = understand_field(item)
+                item["shared_understanding"] = understood
+                if understood.get("decides") and understood.get("analyzer_purpose"):
+                    if purpose in {
+                        "unknown", "name", "father_name", "mother_name",
+                        "guardian", "spouse", "dob", "address",
+                    }:
+                        purpose = understood.get("analyzer_purpose")
+                        confidence = "low" if understood.get("ambiguous") and purpose != "spouse" else "high"
             item["purpose"] = purpose
             item["confidence"] = confidence
             item["understanding"] = _understanding(purpose, confidence)

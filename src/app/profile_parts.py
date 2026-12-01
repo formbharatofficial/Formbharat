@@ -53,16 +53,9 @@ def _tokens(text):
 
 
 def name_piece(field):
-    tokens = _tokens(_blob(field))
-    if {"first", "name"} <= tokens:
-        return "first"
-    if {"middle", "name"} <= tokens:
-        return "middle"
-    if "surname" in tokens or {"last", "name"} <= tokens:
-        return "last"
-    if {"full", "name"} <= tokens:
-        return "full"
-    return ""
+    from app.field_understanding import name_piece_of
+
+    return name_piece_of(field)
 
 
 def _caption(field):
@@ -71,31 +64,67 @@ def _caption(field):
     return " ".join(str(field.get("group") or "").split()).lower()
 
 
-def person_key(field):
-    """Whose saved name belongs in this box.
+_RELATIVES = (
+    ("father", "father_name"),
+    ("mother", "mother_name"),
+    ("guardian", "guardian_name"),
+)
+_UNSETTLED_PERSON = re.compile(r"relation|relative|spouse|husband|\bwife\b")
 
-    The row caption decides. A Relation or Father row is never the applicant,
-    even when the box itself only says FIRST NAME.
+
+def _relatives_in(text):
+    return {key for word, key in _RELATIVES if re.search(rf"(?<!grand)(?<!step){word}", text)}
+
+
+def _person_from(text):
+    """(key, decided) for one piece of field context."""
+    people = _relatives_in(text)
+    if len(people) > 1 or (people and _UNSETTLED_PERSON.search(text)):
+        return "", True
+    if people:
+        return people.pop(), True
+    if _UNSETTLED_PERSON.search(text):
+        return "", False
+    if "applicant" in text:
+        return "name", True
+    return "", False
+
+
+def person_key(field):
+    """Whose saved name belongs in this box, or empty when the form must ask.
+
+    Father, mother, or guardian is used only when the box, its row caption,
+    or the relation chosen in its own row says so. A Relation, spouse, or
+    husband row with nothing chosen is never guessed.
     """
-    text = _caption(field) or _blob(field)
-    if "mother" in text and "father" not in text and "applicant" not in text:
-        return "mother_name"
-    if any(word in text for word in ("father", "relation", "guardian", "spouse", "husband")):
-        return "father_name"
+    from app.field_understanding import understand_field
+
+    box = field if isinstance(field, dict) else {"label": field}
+    understood = understand_field(box)
+    if isinstance(field, dict):
+        field["shared_understanding"] = understood
+    if understood.get("concept") == "person_name":
+        return understood.get("profile_key") or ""
+    if understood.get("decides"):
+        return ""
     return "name"
 
 
-def assigned_key(field, proposed):
-    """Keep a model's key only when the row caption does not name someone else."""
+def assigned_key(field, proposed, profile=None):
+    """Keep a model's key only when the shared reading confirms it."""
+    from app.field_understanding import understand_field
+
     proposed = str(proposed or "").strip()
-    if not isinstance(field, dict) or not _caption(field):
-        return proposed
-    names_a_person = name_piece(field) or proposed in {
-        "name", "father_name", "mother_name", "guardian_name",
-    }
-    if not names_a_person:
-        return proposed
-    return person_key(field)
+    understood = understand_field(field, model_hint=proposed, profile=profile)
+    if isinstance(field, dict):
+        field["shared_understanding"] = understood
+    if understood.get("decides"):
+        if understood.get("ambiguous") or not understood.get("profile_key"):
+            return ""
+        return understood.get("profile_key") or ""
+    if proposed in {"name", "father_name", "mother_name", "guardian_name", "dob", "address", "category"}:
+        return ""
+    return proposed
 
 
 def _date_numbers(value):
@@ -125,6 +154,9 @@ def format_dob(value, field):
     if "dd/mm" in hint:
         return f"{day:02d}/{month:02d}/{year:04d}"
     if "dd-mm" in hint or "dd.mm" in hint:
+        return f"{day:02d}-{month:02d}-{year:04d}"
+    # Sarathi and many Indian LL forms use text boxes named dateOfBirth.
+    if "dateofbirth" in hint.replace(" ", "") or hint.strip() in {"dob", "birth"}:
         return f"{day:02d}-{month:02d}-{year:04d}"
     return str(value or "").strip()
 
@@ -160,14 +192,21 @@ def _own(field):
 def address_slot(field):
     """Which line of one saved address this box is, or empty for a whole address."""
     text = _own(field)
+    compact = text.replace(" ", "")
     tokens = _tokens(text)
     if tokens & {"email", "pincode", "mobile", "phone", "tehsil", "taluka", "village"}:
         return ""
-    if tokens & {"house", "door", "flat", "flatno"} or "flat no" in text or "door/flat" in text:
+    if (
+        tokens & {"house", "door", "flat", "flatno", "houseno"}
+        or "flat no" in text
+        or "door/flat" in text
+        or "houseno" in compact
+        or "house" in compact
+    ):
         return "house"
-    if tokens & {"street", "locality"} or "police station" in text:
+    if tokens & {"street", "locality"} or "police station" in text or "street" in compact:
         return "street"
-    if tokens & {"landmark", "location"}:
+    if tokens & {"landmark", "location"} or "location" in compact:
         return "location"
     return ""
 
@@ -181,7 +220,8 @@ def address_written(value, field):
     parts = address_lines(text)
     slot = address_slot(field)
     if slot == "house":
-        return parts[0] if len(parts) > 1 else ""
+        # Single-line address still fills house/door boxes on Indian portals.
+        return parts[0] if parts else ""
     if slot == "street":
         if len(parts) > 1:
             return parts[1]
@@ -195,21 +235,95 @@ def address_written(value, field):
     return text
 
 
+def age_years(value):
+    """Whole years from a saved DOB, or empty when the date is unreadable."""
+    numbers = _date_numbers(value)
+    if numbers is None:
+        return ""
+    year, month, day = numbers
+    from datetime import date
+
+    try:
+        born = date(year, month, day)
+    except ValueError:
+        return ""
+    today = date.today()
+    years = today.year - born.year - ((today.month, today.day) < (born.month, born.day))
+    if years < 0 or years > 120:
+        return ""
+    return str(years)
+
+
 def written_value(key, value, field):
     """Return the saved piece that belongs in this box."""
+    from app.fill_semantics import accept_fill_value
+
     text = str(value or "").strip()
     if not text:
         return ""
     piece = name_piece(field)
-    if key in {"name", "father_name", "mother_name", "guardian_name"} and piece:
-        return name_parts(text).get(piece) or ""
-    if key == "dob":
-        return format_dob(text, field)
-    if key == "mobile":
-        return mobile_digits(text)
-    if key == "address":
-        return address_written(text, field)
-    return text
+    if isinstance(field, dict):
+        shared = field.get("shared_understanding") if isinstance(field.get("shared_understanding"), dict) else {}
+        piece = piece or str(shared.get("name_piece") or "").strip()
+    candidate = text
+    if key in {
+        "name", "father_name", "mother_name", "guardian_name",
+        "representative_name", "aadhaar_name",
+    } and piece:
+        candidate = name_parts(text).get(piece) or ""
+    # Sarathi relationType asks Father/Mother/Guardian, not the relative's name.
+    elif key == "father_name":
+        hint = _blob(field).replace(" ", "")
+        if "relationtype" in hint or hint in {"relation", "relationtype"}:
+            candidate = "Father"
+    elif key == "mother_name":
+        hint = _blob(field).replace(" ", "")
+        if "relationtype" in hint or hint in {"relation", "relationtype"}:
+            candidate = "Mother"
+    elif key == "dob":
+        hint = _blob(field)
+        field_id = str(field.get("id") or "").casefold() if isinstance(field, dict) else ""
+        # Sarathi age box is labeled/id'd "age" but stores years from DOB.
+        if field_id == "age" or hint.strip() in {"age", "years"} or re.search(r"(^| )age( |$)", hint):
+            candidate = age_years(text)
+        else:
+            candidate = format_dob(text, field)
+    elif key == "gender":
+        label = ""
+        options = []
+        if isinstance(field, dict):
+            label = " ".join(str(field.get("label") or field.get("placeholder") or "").split())
+            options = field.get("options") or []
+        else:
+            label = " ".join(str(field or "").split())
+        folded = text.casefold()
+        if label.casefold() in _GENDERS and (
+            _GENDERS[label.casefold()] == folded or folded.startswith(label.casefold())
+        ):
+            candidate = label
+        else:
+            matched = ""
+            for option in options:
+                opt = option.get("label") if isinstance(option, dict) else option
+                opt = " ".join(str(opt or "").split())
+                if opt and opt.casefold() == folded:
+                    matched = opt
+                    break
+            if matched:
+                candidate = matched
+            else:
+                canonical = _GENDERS.get(folded) or folded
+                candidate = canonical[:1].upper() + canonical[1:] if canonical else text
+    elif key == "mobile":
+        candidate = mobile_digits(text)
+    elif key == "address":
+        candidate = address_written(text, field)
+    elif key == "pincode":
+        candidate = re.sub(r"\D", "", text)
+    ok, _reason = accept_fill_value(key, candidate, field)
+    if not ok:
+        return ""
+    return candidate
 
 
 def suggest(field, profile):
@@ -249,16 +363,15 @@ def suggest(field, profile):
             return _ready("gender", str(profile.get("gender") or "").strip())
 
     if "relation" in hint and "name" not in str(field.get("placeholder") or "").lower():
-        options = field.get("options") if isinstance(field.get("options"), list) else []
-        if str(profile.get("father_name") or "").strip():
-            for option in options:
-                label = str((option or {}).get("label") or "")
-                if "father" in label.lower():
-                    return _ready("father_name", label)
         return None
 
     tokens = _tokens(hint)
-    if "pincode" in tokens or {"pin", "code"} <= tokens:
+    if (
+        tokens & {"pincode", "zip", "zipcode", "postcode"}
+        or {"pin", "code"} <= tokens
+        or {"postal", "code"} <= tokens
+        or {"post", "code"} <= tokens
+    ):
         saved = str(profile.get("pincode") or "").strip()
         if saved:
             return _ready("pincode", saved)

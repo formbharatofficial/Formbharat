@@ -51,9 +51,12 @@ def test_resized_copy_leaves_the_saved_file_unchanged(tmp_path):
 def test_ordinary_photo_is_prepared_and_capture_or_payment_is_not(tmp_path):
     photo = _png(1000, 800)
     documents = [
-        {"id": 1, "doc_type": "aadhaar", "filename": "aadhaar.png", "data": photo},
-        {"id": 2, "doc_type": "photo", "filename": "face.png", "data": photo},
+        {"id": 1, "profile_id": 1, "verified": True, "doc_type": "aadhaar", "filename": "aadhaar.png", "data": photo},
+        {"id": 2, "profile_id": 1, "verified": True, "doc_type": "photo", "filename": "face.png", "data": photo},
     ]
+    from app.form_workflow import WorkflowSession
+    session = WorkflowSession()
+    session.grant_attachment("http://local/form", {"id": "photo"}, 2, 1)
     planned = plan_attachments(
         [
             _field(id="photo", name="photo", type="file", label="Photograph"),
@@ -63,6 +66,9 @@ def test_ordinary_photo_is_prepared_and_capture_or_payment_is_not(tmp_path):
         documents,
         tmp_path / "copies",
         max_bytes=80_000,
+        profile_id=1,
+        page_url="http://local/form",
+        consents=session.attachment_consents,
     )
 
     ready = planned[0]
@@ -128,11 +134,20 @@ def test_ordinary_file_input_receives_the_prepared_copy(tmp_path):
             self.paths = []
 
         def evaluate(self, script, arg):
-            return {"index": 0, "capture": "", "type": "file"}
+            text = str(script or "")
+            if "files.length" in text or "node.files" in text:
+                assert self.paths, "readback before set_input_files"
+                return {"count": 1, "name": "copy.jpg", "size": 3}
+            return {"index": 0, "id": "photo", "name": "photo", "capture": "", "type": "file"}
 
         def locator(self, selector):
+            if selector == "body":
+                return self
             assert selector == 'input[type="file"]'
             return self
+
+        def inner_text(self, timeout=None):
+            return ""
 
         def nth(self, index):
             assert index == 0
@@ -142,6 +157,7 @@ def test_ordinary_file_input_receives_the_prepared_copy(tmp_path):
             self.paths.append(path)
 
     page = Page()
+    page.url = "http://local/form"
     session._page = page
     item = {
         "status": "ready",
@@ -149,11 +165,59 @@ def test_ordinary_file_input_receives_the_prepared_copy(tmp_path):
         "name": "photo",
         "field": "photo",
         "path": str(prepared),
+        "permission": "verified_owned_and_consented",
+        "page_url": "http://local/form",
+        "prepared_dir": str(tmp_path),
+        "document_id": 2,
+        "profile_id": 1,
     }
 
     assert session.attach_files([item]) == ["photo"]
     assert item["status"] == "attached"
+    assert item.get("readback", {}).get("count") == 1
     assert page.paths == [str(prepared)]
+
+
+def test_attach_files_requires_dom_readback(tmp_path):
+    session = BrowserSession()
+    prepared = tmp_path / "copy.jpg"
+    prepared.write_bytes(b"\xff\xd8\xff")
+
+    class Page:
+        def evaluate(self, script, arg):
+            text = str(script or "")
+            if "files.length" in text or "node.files" in text:
+                return {"count": 0, "name": "", "size": 0}
+            return {"index": 0, "id": "photo", "name": "photo", "capture": "", "type": "file"}
+
+        def locator(self, selector):
+            return self
+
+        def nth(self, index):
+            return self
+
+        def set_input_files(self, path):
+            return None
+
+        def inner_text(self, timeout=None):
+            return ""
+
+    page = Page()
+    page.url = "http://local/form"
+    session._page = page
+    item = {
+        "status": "ready",
+        "id": "photo",
+        "name": "photo",
+        "field": "photo",
+        "path": str(prepared),
+        "permission": "verified_owned_and_consented",
+        "page_url": "http://local/form",
+        "prepared_dir": str(tmp_path),
+    }
+    assert session.attach_files([item]) == []
+    assert item["status"] == "needs_user"
+    assert "readback" in item["reason"]
 
 
 def test_saved_profile_photo_is_prepared_without_changing_the_vault(tmp_path, monkeypatch):
@@ -204,12 +268,18 @@ def test_saved_profile_photo_is_prepared_without_changing_the_vault(tmp_path, mo
             </form>
             """
 
-    result = assist_verified_profile(Opener(), "file:///C:/form.html", 1)
+    from app.test_payment_support import grant_paid, signed_in
+    with signed_in(1):
+        application_id = grant_paid(monkeypatch, database)
+        result = assist_verified_profile(
+            Opener(), "file:///C:/form.html", 1,
+            application_id=application_id, vacancy_id=1,
+        )
 
     assert result["submitted"] is False
     assert result["filled"][0]["value"] == "Sunil Kumar"
-    assert result["attachments"][0]["status"] == "ready"
-    assert result["attachments"][0]["bytes"] < len(original)
+    assert result["attachments"][0]["status"] == "needs_user"
+    assert result["attachments"][0]["reason"] == "consent_required"
     assert "path" not in result["attachments"][0]
     assert stored.read_bytes() == original
     assert stored.stat().st_mtime_ns == stamp

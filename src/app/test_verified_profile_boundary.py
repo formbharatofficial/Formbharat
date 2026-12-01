@@ -31,9 +31,11 @@ def client(monkeypatch, tmp_path):
     spec.loader.exec_module(main)
 
     main.app.config["TESTING"] = True
+    main.app.secret_key = "verified-boundary-test"
     verified_profile.init_verified_profile_db()
-
-    return main.app.test_client()
+    from app.testing_access import own_test_profiles, sign_in_test_client
+    own_test_profiles(db, (1,), user_id=61)
+    return sign_in_test_client(main.app.test_client(), 61)
 
 def test_analyze_must_not_use_raw_profile_directly(client):
     raw_profile = dict(profile_module.PROFILE_DEFAULTS)
@@ -42,6 +44,7 @@ def test_analyze_must_not_use_raw_profile_directly(client):
     response = client.post(
         "/analyze",
         json={
+            "profile_id": 1,
             "profile": raw_profile,
             "html": """
             <form>

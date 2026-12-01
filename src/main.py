@@ -1,8 +1,21 @@
 from flask import Flask, request, render_template_string, jsonify
 
-from app.runtime_config import load_env_file
+from app.runtime_config import (
+    install_test_database_guard,
+    load_env_file,
+    require_production_configuration,
+)
 
+install_test_database_guard()
 load_env_file()
+require_production_configuration()
+
+try:
+    from app.sensitive_data_migration import run_startup_migration
+
+    run_startup_migration()
+except Exception:
+    pass
 
 # Optional FormBharat modules
 try:
@@ -50,11 +63,8 @@ app = Flask(__name__)
 
 from app.vacancy import (
     init_vacancy_db,
-    create_vacancy,
     get_vacancy,
     list_vacancies,
-    update_vacancy,
-    delete_vacancy,
     create_vacancy_alert,
     list_vacancy_alerts,
 )
@@ -76,53 +86,13 @@ init_application_tracker_db()
 
 @app.route("/api/vacancies", methods=["POST"])
 def create_vacancy_api():
-    data = request.get_json(silent=True)
-
-    if not isinstance(data, dict):
-        return jsonify({
-            "success": False,
-            "error": "Invalid or missing JSON data"
-        }), 400
-
-    try:
-        vacancy_id = create_vacancy(
-            title=str(data.get("title", "")).strip(),
-            organization=str(data.get("organization", "")).strip(),
-            category=str(data.get("category", "")).strip(),
-            description=str(data.get("description", "")).strip(),
-            eligibility=str(data.get("eligibility", "")).strip(),
-            application_start=str(data.get("application_start", "")).strip(),
-            application_end=str(data.get("application_end", "")).strip(),
-            exam_date=str(data.get("exam_date", "")).strip(),
-            official_link=str(data.get("official_link", "")).strip(),
-            source_name=str(data.get("source_name", "")).strip(),
-            registration_board=str(data.get("registration_board", "")).strip(),
-        )
-
-        return jsonify({
-            "success": True,
-            "vacancy": get_vacancy(vacancy_id)
-        }), 201
-
-    except ValueError as error:
-        return jsonify({
-            "success": False,
-            "error": str(error)
-        }), 400
-
-    except Exception as error:
-        return jsonify({
-            "success": False,
-            "error": "Request could not be completed"
-        }), 500
+    """The catalog is not written by an account."""
+    return _deny_catalog_write()
 
 
 @app.route("/api/vacancies", methods=["GET"])
 def list_vacancies_api():
     try:
-        from app.official_notices import publish_official_notices
-
-        publish_official_notices()
         return jsonify({
             "success": True,
             "vacancies": list_vacancies(
@@ -135,6 +105,16 @@ def list_vacancies_api():
             "success": False,
             "error": "Request could not be completed"
         }), 500
+
+
+@app.route("/api/vacancies/import-curated", methods=["POST"])
+def import_curated_notices_api():
+    """Refuse catalog import over HTTP.
+
+    publish_official_notices() remains the in-process import. Accounts have
+    no role that may trigger that write, and the request cannot supply one.
+    """
+    return _deny_catalog_write()
 
 
 @app.route("/api/vacancies/<int:vacancy_id>", methods=["GET"])
@@ -170,7 +150,9 @@ def vacancy_eligibility_api(vacancy_id):
             "success": False,
             "error": "Vacancy not found",
         }), 404
-    profile_id = request.args.get("profile_id", default=1, type=int)
+    profile_id = request.args.get("profile_id", type=int)
+    if profile_id is None:
+        return jsonify({"success": False, "error": "profile_id is required"}), 400
     try:
         denied = _deny_slot(profile_id)
         if denied is not None:
@@ -186,32 +168,14 @@ def vacancy_eligibility_api(vacancy_id):
 
 @app.route("/api/vacancies/<int:vacancy_id>", methods=["PUT"])
 def update_vacancy_api(vacancy_id):
-    data = request.get_json(silent=True)
-    if not isinstance(data, dict):
-        return jsonify({
-            "success": False,
-            "error": "Invalid or missing JSON data"
-        }), 400
-    try:
-        vacancy = update_vacancy(vacancy_id, **data)
-        if vacancy is None:
-            return jsonify({
-                "success": False,
-                "error": "Vacancy not found"
-            }), 404
-        return jsonify({"success": True, "vacancy": vacancy})
-    except ValueError as error:
-        return jsonify({"success": False, "error": str(error)}), 400
+    """The catalog is not changed by an account."""
+    return _deny_catalog_write()
 
 
 @app.route("/api/vacancies/<int:vacancy_id>", methods=["DELETE"])
 def delete_vacancy_api(vacancy_id):
-    if not delete_vacancy(vacancy_id):
-        return jsonify({
-            "success": False,
-            "error": "Vacancy not found"
-        }), 404
-    return jsonify({"success": True, "deleted": True})
+    """The catalog is not removed by an account."""
+    return _deny_catalog_write()
 
 
 @app.route("/api/vacancies/<int:vacancy_id>/alerts", methods=["POST"])
@@ -231,6 +195,8 @@ def create_vacancy_alert_api(vacancy_id):
         }), 404
     try:
         profile_id = data.get("profile_id")
+        if profile_id is None:
+            return jsonify({"success": False, "error": "profile_id is required"}), 400
         if not profile_exists(profile_id):
             raise ValueError("profile_id must refer to an existing profile")
         denied = _deny_slot(profile_id)
@@ -272,11 +238,34 @@ def _deny_slot(profile_id):
     return guard_response(profile_id)
 
 
+def _require_login():
+    """The same revocable account session used by the rest of the app."""
+    from app.ownership import current_user_id
+    if current_user_id() is None:
+        return jsonify({"success": False, "error": "Login is required."}), 401
+    return None
+
+
+def _deny_catalog_write():
+    """Block every account from writing the central vacancy catalog.
+
+    Anonymous callers get 401. A signed-in account gets 403. The request
+    body is ignored, so it cannot carry a trust or import flag.
+    """
+    denied = _require_login()
+    if denied is not None:
+        return denied
+    return jsonify({
+        "success": False,
+        "error": "Catalog changes are not available to this account.",
+    }), 403
+
+
 def _viewer_slot():
     from app.ownership import SlotAccessError, current_user_id, owned_slot_for_session
 
     if current_user_id() is None:
-        return 1
+        return ""
     try:
         return owned_slot_for_session()
     except SlotAccessError:
@@ -313,6 +302,8 @@ def _attach_vacancy_reference(application):
     linked["official_link"] = vacancy.get("official_link") or ""
     linked["deadline"] = vacancy.get("application_end") or ""
     linked["registration_board"] = vacancy.get("registration_board") or ""
+    if not linked.get("post_name"):
+        linked["post_name"] = vacancy.get("post_name") or ""
     return linked
 
 
@@ -338,6 +329,11 @@ def create_application_api():
         denied = _deny_slot(profile_id)
         if denied is not None:
             return denied
+        if data.get("status") == "submitted":
+            return jsonify({
+                "success": False,
+                "error": "Confirm that you personally submitted the form",
+            }), 400
         vacancy_id = _vacancy_id_for_application(data)
         application = create_application(
             profile_id,
@@ -422,10 +418,37 @@ def update_application_status_api(profile_id, application_id):
                 "success": False,
                 "error": "Application not found"
             }), 404
+        if data.get("save_number") is True:
+            from app.application_tracker import save_application_number
+            application = save_application_number(
+                application_id,
+                data.get("application_number"),
+                permission=data.get("permission") is True,
+                correct=data.get("correct") is True,
+            )
+            return jsonify({
+                "success": True,
+                "application": _attach_vacancy_reference(application),
+                "application_number_verified": False,
+            })
+        if data.get("confirm_submission") is True:
+            from app.application_tracker import confirm_user_submission
+            application = confirm_user_submission(application_id, confirmed=True)
+            return jsonify({
+                "success": True,
+                "application": _attach_vacancy_reference(application),
+            })
+        if data.get("status") == "submitted":
+            return jsonify({
+                "success": False,
+                "error": "Confirm that you personally submitted the form",
+            }), 400
         application = update_application_status(
             application_id,
             data.get("status"),
             note=str(data.get("note", "")).strip(),
+            actor="user",
+            reason=str(data.get("note", "")).strip(),
         )
         if application is None:
             return jsonify({
@@ -457,6 +480,22 @@ def application_history_api(profile_id, application_id):
         return jsonify({
             "success": True,
             "history": list_application_history(application_id),
+        })
+    except ValueError as error:
+        return jsonify({"success": False, "error": str(error)}), 400
+
+
+@app.route("/api/applications/<int:profile_id>/notices", methods=["GET"])
+def application_notices_api(profile_id):
+    try:
+        denied = _deny_slot(profile_id)
+        if denied is not None:
+            return denied
+        from app.application_tracker import list_application_notices, official_sync_status
+        return jsonify({
+            "success": True,
+            "notices": list_application_notices(profile_id),
+            "official_sync": official_sync_status(),
         })
     except ValueError as error:
         return jsonify({"success": False, "error": str(error)}), 400
@@ -2071,7 +2110,65 @@ function renderVacancy(item) {
     }
     card.textContent = (item.title || "Notice") + linkDate(item);
     line.appendChild(card);
+    line.appendChild(eligibilityNote(item));
     return line;
+}
+
+function pageProfileId() {
+    const params = new URLSearchParams(window.location.search);
+    const value = Number(params.get("profile_id"));
+    if (!Number.isInteger(value) || value < 1 || value > 5) {
+        return 0;
+    }
+    return value;
+}
+
+function eligibilityWords(status) {
+    if (status === "met") {
+        return "Eligible";
+    }
+    if (status === "not_met") {
+        return "Not Eligible";
+    }
+    return "Information Required";
+}
+
+function eligibilityNote(item) {
+    const note = document.createElement("p");
+    note.className = "fb-eligibility";
+    const profileId = pageProfileId();
+    if (!profileId || !item.id) {
+        note.textContent = "Eligibility: Information Required";
+        note.style.color = "#92400e";
+        return note;
+    }
+    note.textContent = "Eligibility: Information Required";
+    note.style.color = "#92400e";
+    fetch("/api/vacancies/" + encodeURIComponent(item.id) + "/eligibility?profile_id=" + profileId)
+        .then(function(response) { return response.json(); })
+        .then(function(data) {
+            const status = data && data.status;
+            const lines = ["Eligibility: " + eligibilityWords(status)];
+            (data.details || []).forEach(function(detail) {
+                lines.push(
+                    (detail.field || "Rule") + ": " + eligibilityWords(detail.status)
+                    + ". " + (detail.reason || "")
+                );
+            });
+            note.textContent = lines.join(" ");
+            if (status === "met") {
+                note.style.color = "#166534";
+            } else if (status === "not_met") {
+                note.style.color = "#991b1b";
+            } else {
+                note.style.color = "#92400e";
+            }
+        })
+        .catch(function() {
+            note.textContent = "Eligibility: Information Required";
+            note.style.color = "#92400e";
+        });
+    return note;
 }
 
 function showNotices() {
@@ -2173,6 +2270,10 @@ button{margin-top:12px;background:#146c43;color:#fff;border:0;font-weight:bold}
 <button type="button" id="load">Dikhao</button>
 <p id="application-message">Aapki applications yahin dikhengi.</p>
 <div id="application-list"></div>
+<h2>Status notices</h2>
+<div id="notice-list"></div>
+<h2>Deadline alerts</h2>
+<div id="alert-list"></div>
 </div>
 <script>
 const savedSlot = document.getElementById("profile_id").getAttribute("data-slot");
@@ -2204,9 +2305,16 @@ function renderHistory(history) {
     }
     history.forEach(function(entry) {
         const line = document.createElement("p");
-        let text = entry.status || "";
-        if (entry.note) {
-            text += " — " + entry.note;
+        let text = "";
+        if (entry.previous_status) {
+            text += entry.previous_status + " -> ";
+        }
+        text += entry.status || "";
+        if (entry.actor) {
+            text += " by " + entry.actor;
+        }
+        if (entry.reason || entry.note) {
+            text += " — " + (entry.reason || entry.note);
         }
         if (entry.created_at) {
             text += " (" + entry.created_at + ")";
@@ -2224,14 +2332,85 @@ function renderApplication(item, history) {
     title.textContent = item.title || "Application";
     card.appendChild(title);
     addLine(card, "Organization:", item.organization);
+    addLine(card, "Post:", item.post_name);
+    addLine(card, "Profile:", item.profile_id);
     const status = document.createElement("p");
     status.className = "fb-status";
     status.textContent = item.status || "";
     card.appendChild(status);
+    if (item.status !== "submitted") {
+        const pending = document.createElement("p");
+        pending.textContent = "Not submitted. FormBharat does not submit the government form.";
+        card.appendChild(pending);
+    }
     addLine(card, "Vacancy:", item.vacancy_id);
+    addLine(card, "Application number:", item.application_number);
+    const numberNote = document.createElement("p");
+    numberNote.textContent = "An application number saved here is only what you typed. It is not officially verified.";
+    card.appendChild(numberNote);
+    const numberBox = document.createElement("input");
+    numberBox.type = "text";
+    numberBox.setAttribute("aria-label", "Application number");
+    card.appendChild(numberBox);
+    const allow = document.createElement("input");
+    allow.type = "checkbox";
+    allow.id = "allow-number-" + item.id;
+    const allowLabel = document.createElement("label");
+    allowLabel.htmlFor = allow.id;
+    allowLabel.textContent = "I allow this application number to be saved";
+    card.appendChild(allow);
+    card.appendChild(allowLabel);
+    let replaceBox = null;
+    if (item.application_number) {
+        replaceBox = document.createElement("input");
+        replaceBox.type = "checkbox";
+        replaceBox.id = "replace-number-" + item.id;
+        const replaceLabel = document.createElement("label");
+        replaceLabel.htmlFor = replaceBox.id;
+        replaceLabel.textContent = "Replace the saved application number";
+        card.appendChild(replaceBox);
+        card.appendChild(replaceLabel);
+    }
+    const saveNumber = document.createElement("button");
+    saveNumber.type = "button";
+    saveNumber.textContent = "Save application number";
+    saveNumber.onclick = function() {
+        const body = {
+            save_number: true,
+            permission: allow.checked === true,
+            application_number: numberBox.value
+        };
+        if (replaceBox && replaceBox.checked) {
+            body.correct = true;
+        }
+        fetch("/api/applications/" + item.profile_id + "/" + item.id, {
+            method: "PUT",
+            headers: {"Content-Type": "application/json"},
+            body: JSON.stringify(body)
+        }).then(function() { loadApplications(); });
+    };
+    card.appendChild(saveNumber);
+    addLine(card, "Started:", item.created_at);
     addLine(card, "Deadline:", item.deadline);
     addLine(card, "Official link:", item.official_link);
+    addLine(card, "Registration board:", item.registration_board);
     addLine(card, "Updated:", item.updated_at);
+    if (item.status !== "submitted") {
+        const confirmNote = document.createElement("p");
+        confirmNote.textContent = "Press the button only if you personally completed the final submission on the official site. Filling fields or reaching a review page does not count.";
+        card.appendChild(confirmNote);
+        const confirm = document.createElement("button");
+        confirm.type = "button";
+        confirm.textContent = "I personally submitted this form";
+        confirm.onclick = function() {
+            fetch("/api/applications/" + item.profile_id + "/" + item.id, {
+                method: "PUT",
+                headers: {"Content-Type": "application/json"},
+                body: JSON.stringify({confirm_submission: true})
+            }).then(function() { loadApplications(); });
+        };
+        card.appendChild(confirm);
+    }
     if (item.vacancy_id) {
         const job = document.createElement("a");
         job.href = "/job/" + encodeURIComponent(item.vacancy_id);
@@ -2262,9 +2441,9 @@ async function loadApplications() {
         const applications = data.applications || [];
         if (!applications.length) {
             message.textContent = "No applications saved yet.";
-            return;
+        } else {
+            message.textContent = "";
         }
-        message.textContent = "";
         for (const item of applications) {
             let history = [];
             const historyResponse = await fetch(
@@ -2276,9 +2455,66 @@ async function loadApplications() {
             }
             list.appendChild(renderApplication(item, history));
         }
+        await loadNotices(profileId);
+        await loadAlerts(profileId);
     } catch (error) {
         message.textContent = "Could not load applications.";
     }
+}
+
+async function loadNotices(profileId) {
+    const list = document.getElementById("notice-list");
+    list.replaceChildren();
+    const response = await fetch("/api/applications/" + profileId + "/notices");
+    const data = await response.json();
+    if (!data.success) {
+        const line = document.createElement("p");
+        line.textContent = data.error || "Could not load notices.";
+        list.appendChild(line);
+        return;
+    }
+    const notices = data.notices || [];
+    if (!notices.length) {
+        const empty = document.createElement("p");
+        empty.textContent = "No status notices yet.";
+        list.appendChild(empty);
+        return;
+    }
+    notices.forEach(function(notice) {
+        const line = document.createElement("p");
+        line.textContent = (notice.message || notice.event || "") + " (" + (notice.created_at || "") + ")";
+        list.appendChild(line);
+    });
+}
+
+async function loadAlerts(profileId) {
+    const list = document.getElementById("alert-list");
+    list.replaceChildren();
+    const response = await fetch("/api/vacancy-alerts/" + profileId);
+    const data = await response.json();
+    if (!data.success) {
+        const line = document.createElement("p");
+        line.textContent = data.error || "Could not load alerts.";
+        list.appendChild(line);
+        return;
+    }
+    const alerts = data.alerts || [];
+    if (!alerts.length) {
+        const empty = document.createElement("p");
+        empty.textContent = "No deadline alerts saved.";
+        list.appendChild(empty);
+        return;
+    }
+    alerts.forEach(function(alert) {
+        const card = document.createElement("article");
+        card.className = "card";
+        const title = document.createElement("h3");
+        title.textContent = alert.vacancy_title || "Vacancy";
+        card.appendChild(title);
+        addLine(card, "Deadline:", alert.deadline);
+        addLine(card, "Alert status:", alert.alert_status);
+        list.appendChild(card);
+    });
 }
 
 document.getElementById("load").onclick = loadApplications;
@@ -2418,12 +2654,89 @@ def health():
 
     from app.runtime_config import gemini_api_key
 
+    from app.accounts import email_reset_available
+    from app.document_encryption import encryption_status
+    from app.fill_fee import checkout_mode
+
+    documents = encryption_status()
     return jsonify({
         "status": "ok",
         "service": "FormBharat",
         "version": "1.0",
         "gemini_configured": bool(gemini_api_key()),
+        "document_uploads": documents.get("new_uploads"),
+        "password_reset": "configured" if email_reset_available() else "disabled",
+        "checkout": checkout_mode(),
+        "agent": "FormBharatAgent",
     })
+
+
+# --------------------------------------------------
+# FormBharat Agent (thin orchestration over existing tools)
+# --------------------------------------------------
+
+@app.route("/api/agent", methods=["GET", "POST"])
+def formbharat_agent_api():
+    """Run one FormBharatAgent goal. Does not submit OTP/CAPTCHA/payment/final.
+
+    GET returns agent status. POST body: {"goal": "...", ...goal kwargs}.
+    Autofill still requires sessions wiring via local-assist / apply UI.
+    """
+    from app.formbharat_agent import get_agent
+    from app.ownership import SlotAccessError
+
+    agent = get_agent(app)
+    if request.method == "GET":
+        return jsonify(agent.status())
+
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({
+            "success": False,
+            "error": "JSON body required",
+            "code": "bad_request",
+        }), 400
+    goal = str(data.get("goal") or "").strip().lower()
+    kwargs = {key: value for key, value in data.items() if key != "goal"}
+
+    if goal in {"autofill", "profile_bundle", "check_eligibility", "list_applications", "create_application"}:
+        profile_id = kwargs.get("profile_id")
+        if profile_id is not None:
+            try:
+                denied = _deny_slot(profile_id)
+            except (TypeError, ValueError):
+                denied = None
+            if denied is not None:
+                return denied
+
+    if goal == "autofill":
+        kwargs["sessions"] = app.extensions.setdefault("local_browser_sessions", {})
+        from app.browser import BrowserSession
+        kwargs["browser_factory"] = BrowserSession
+
+    try:
+        result = agent.run(goal, **kwargs)
+    except SlotAccessError as error:
+        return jsonify({
+            "success": False,
+            "error": str(error),
+            "code": "forbidden",
+            "submitted": False,
+        }), 403
+    except Exception as error:
+        return jsonify({
+            "success": False,
+            "error": "Request could not be completed",
+            "code": "exception",
+            "detail": type(error).__name__,
+        }), 500
+
+    status = 200 if result.get("success") else 400
+    if result.get("code") in {"not_found"}:
+        status = 404
+    if result.get("code") in {"user_controlled", "forbidden"}:
+        status = 403
+    return jsonify(result), status
 
 
 # --------------------------------------------------
@@ -2504,7 +2817,9 @@ def analyze():
         # Bible boundary:
         # Raw Profile must never be used for form filling.
         # Form filling may use only an explicitly Verified Profile.
-        profile_id = data.get("profile_id", 1)
+        profile_id = data.get("profile_id")
+        if profile_id is None:
+            return jsonify({"success": False, "error": "profile_id is required"}), 400
         if isinstance(profile_id, str) and profile_id.strip().isdigit():
             profile_id = int(profile_id.strip())
         if (
@@ -2680,15 +2995,27 @@ def test_form():
 # --------------------------------------------------
 
 def serve():
-    from app.runtime_config import load_settings
+    from app.runtime_config import (
+        load_settings,
+        require_production_configuration,
+        trusted_local_proxy,
+    )
 
     settings = load_settings()
     if settings["production"]:
+        require_production_configuration()
         app.config["DEBUG"] = False
         app.config["PROPAGATE_EXCEPTIONS"] = False
+        app.config["SESSION_COOKIE_SECURE"] = True
+        settings["storage_dir"].mkdir(parents=True, exist_ok=True)
         from waitress import serve as waitress_serve
 
-        waitress_serve(app, host=settings["host"], port=settings["port"])
+        waitress_serve(
+            app,
+            host=settings["host"],
+            port=settings["port"],
+            **trusted_local_proxy(),
+        )
         return
 
     app.run(

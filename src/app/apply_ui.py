@@ -1,5 +1,7 @@
 """Job detail, board account (when the job needs it), profile check, fee, start."""
 
+import hashlib
+import hmac
 import os
 import tempfile
 from urllib.parse import urlparse
@@ -20,17 +22,22 @@ from app.media_rules import RRB_SIGNATURE, photo_guidance
 from app.fill_fee import (
     FEE_RUPEES,
     FillFeeError,
+    checkout_public,
     confirm_razorpay_payment,
     create_fee,
+    create_test_order,
     fee_settings,
+    record_checkout_event,
     has_paid_fee,
     latest_fee,
+    payment_lookup,
     upi_link,
     upi_request,
 )
 from app.ownership import SlotAccessError, current_user_id, owned_slot_for_session
 from app.profile import get_profile
 from app.request_guard import issue_csrf_token
+from app.runtime_config import pan_application_url
 from app.vacancy import get_vacancy
 
 
@@ -156,6 +163,7 @@ PAY_PAGE = """
 <p class="fb-note">OTP, CAPTCHA, and final Submit stay with you.</p>
 {% if error %}<p class="fb-alert">{{ error }}</p>{% endif %}
 {% if paid %}
+<p class="ok" id="formbharat-pay-state">{{ pay_hi }} {{ pay_en }}</p>
 <p class="ok">₹{{ fee }} mil gaya. Ab start-fill khul sakta hai.</p>
 <a class="fb-go" href="{{ start_url }}">आगे बढ़ें</a>
 {% else %}
@@ -164,7 +172,7 @@ PAY_PAGE = """
 <label class="fb-choice"><input type="radio" name="method" value="upi" checked> Wallet / UPI / PhonePe</label>
 <label class="fb-choice"><input type="radio" name="method" value="card"> Debit/Credit Card</label>
 <label class="fb-choice"><input type="radio" name="method" value="netbanking"> Net Banking</label>
-<button class="fb-go" type="submit">₹{{ fee }} का भुगतान करें Pay ₹{{ fee }}</button>
+<button class="fb-go" id="formbharat-choose-method" type="submit">₹{{ fee }} का भुगतान करें Pay ₹{{ fee }}</button>
 </form>
 {% if upi %}
 <p class="fb-note">UPI ऐप में ₹{{ fee }} खुलेगा। PhonePe यह नहीं बताता कि पैसे आ गए, इसलिए paid खुद नहीं लिखा जाएगा।</p>
@@ -173,13 +181,109 @@ PAY_PAGE = """
 {% if not collectable %}
 <p class="fb-note">UPI आईडी या Razorpay चाबी नहीं है। unpaid को paid नहीं लिखा जाएगा।</p>
 {% endif %}
+<p class="fb-note" id="formbharat-pay-state">{{ pay_hi }} {{ pay_en }}</p>
+{% if checkout.mode == 'test' %}
+<form method="POST" action="{{ checkout_url }}">
+<input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+<button class="fb-go" id="formbharat-create-order" type="submit">₹{{ fee }} टेस्ट चेकआउट खोलें</button>
+</form>
+{% if checkout.ready %}
+<p id="formbharat-order" data-order="{{ checkout.order_id }}" data-amount="{{ checkout.amount }}" data-currency="{{ checkout.currency }}" data-application="{{ checkout.application_id }}">Order {{ checkout.order_id }}</p>
+{% if checkout.local %}
+<form method="POST" action="{{ local_url }}">
+<input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+<input type="hidden" name="event" value="success">
+<button class="fb-go" id="formbharat-local-success" type="submit">टेस्ट भुगतान सफल मानें</button>
+</form>
+<form method="POST" action="{{ local_url }}">
+<input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+<input type="hidden" name="event" value="cancel">
+<button class="fb-go" id="formbharat-local-cancel" type="submit">रद्द करें Cancel</button>
+</form>
+<form method="POST" action="{{ local_url }}">
+<input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+<input type="hidden" name="event" value="fail">
+<button class="fb-go" id="formbharat-local-fail" type="submit">असफल Failed</button>
+</form>
+{% else %}
+<button class="fb-go" id="formbharat-razorpay-checkout" type="button">Razorpay Test Checkout</button>
+<script src="https://checkout.razorpay.com/v1/checkout.js"></script>
+<script>
+document.getElementById("formbharat-razorpay-checkout").onclick = function () {
+  var options = {
+    key: {{ checkout.key_id|tojson }},
+    amount: {{ checkout.amount }},
+    currency: {{ checkout.currency|tojson }},
+    order_id: {{ checkout.order_id|tojson }},
+    name: "FormBharat",
+    description: "Fill service fee",
+    handler: function (response) {
+      fetch({{ verify_url|tojson }}, {
+        method: "POST",
+        headers: {"Content-Type": "application/json", "X-FormBharat-Token": {{ csrf_token|tojson }}},
+        body: JSON.stringify({
+          razorpay_order_id: response.razorpay_order_id,
+          razorpay_payment_id: response.razorpay_payment_id,
+          razorpay_signature: response.razorpay_signature
+        })
+      }).then(function () { window.location.reload(); });
+    },
+    modal: { ondismiss: function () {
+      fetch({{ event_url|tojson }}, {method: "POST", headers: {"Content-Type": "application/x-www-form-urlencoded"}, body: "csrf_token=" + encodeURIComponent({{ csrf_token|tojson }}) + "&event=cancel"});
+    }}
+  };
+  new Razorpay(options).open();
+};
+</script>
+{% endif %}
+{% endif %}
+{% elif checkout.mode == 'refused' %}
+<p class="fb-alert">Live Razorpay is refused. Test mode only.</p>
+{% else %}
+<p class="fb-note">Razorpay test checkout is not configured.</p>
+{% endif %}
 <p class="fb-note">Status: {{ status }}। पुराना शुरू पन्ना तभी खुलता है जब Razorpay paid लिखे। सरकारी साइट पर लिखना नीचे वाले बटन से अभी शुरू होता है।</p>
 {% endif %}
 <form method="POST" action="{{ fill_url }}">
 <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-<button class="fb-go" type="submit">सरकारी साइट पर भरो</button>
+<input type="hidden" name="application_id" value="{{ application_id }}">
+<button class="fb-go" id="formbharat-start-fill" type="submit">सरकारी साइट पर भरो</button>
 </form>
 <p class="fb-note">Edge खुलेगा। सेव प्रोफाइल और दस्तावेज़ वहाँ लिखे जाएँगे। लाइव फोटो, ओटीपी, कैप्चा, पासवर्ड और Submit आप करेंगे। Submit नहीं होगा।</p>
+</section>
+</div>
+</body>
+</html>
+"""
+
+VERIFICATION_BLOCK_PAGE = """
+<!DOCTYPE html>
+<html lang="hi">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>FormBharat Profile Verification</title>
+</head>
+<body>
+<div class="container">
+<section class="card fb-hero">
+<h1>PROFILE VERIFICATION / प्रोफ़ाइल जाँच</h1>
+<p><strong>{{ report.overall_en }}</strong></p>
+<p>{{ report.overall_hi }}</p>
+<p>Assisted Form Filling is paused. FormBharat will not choose a Profile or document value.</p>
+<p>सहायता से फॉर्म भरना रुका है। FormBharat स्वयं कोई मान नहीं चुनेगा।</p>
+</section>
+<section class="card">
+{% for item in report.critical %}
+<p><strong>{{ item.field_en }} / {{ item.field_hi }}</strong></p>
+<p>Profile {{ item.field_en }}: {{ item.profile_value or '—' }}</p>
+<p>Document: {{ item.document_label or item.document_type }} ({{ item.document_name }})</p>
+<p>Document {{ item.field_en }}: {{ item.document_value or '—' }}</p>
+<p>{{ item.reason_en }}</p>
+<p>{{ item.reason_hi }}</p>
+{% endfor %}
+<p><a class="fb-go" href="{{ profile_url }}">Open Profile verification / प्रोफ़ाइल जाँच खोलें</a></p>
+<p class="fb-note">You can still view and edit your Profile and Documents.</p>
 </section>
 </div>
 </body>
@@ -493,6 +597,19 @@ def _slot():
         return None
 
 
+def _verification_block(slot):
+    from app.profile_document_verification import filling_gate
+
+    report = filling_gate(slot)
+    if not report:
+        return None
+    return render_template_string(
+        VERIFICATION_BLOCK_PAGE,
+        report=report,
+        profile_url=url_for("profile_page") + "#profile-verification",
+    ), 409
+
+
 def _board_for_vacancy(vacancy):
     requirement = requirement_for_vacancy(vacancy)
     if requirement.get("state") != "required":
@@ -543,15 +660,29 @@ def _form_page_url(vacancy):
     return ""
 
 
-def _site_fill(slot, url, again=False, learner_choice=None):
+def _site_fill(slot, url, again=False, learner_choice=None, application_id=None, vacancy_id=None, form_key="", start_nonce=None):
     from app.browser import BrowserSession
+    from app.fill_fee import claim_agent_start
     from app.rendered_assist import run_local_assist
 
     payload = {
         "profile_id": slot,
         "url": url,
         "action": "reread" if again else "open",
+        "application_id": application_id,
+        "vacancy_id": vacancy_id,
+        "form_key": form_key,
     }
+    if start_nonce:
+        payload["start_nonce"] = start_nonce
+    elif not again:
+        granted = claim_agent_start(
+            application_id,
+            slot,
+            vacancy_id=vacancy_id,
+            form_key=form_key,
+        )
+        payload["start_nonce"] = granted.get("start_nonce")
     if learner_choice:
         payload["learner_choice"] = learner_choice
     try:
@@ -732,7 +863,7 @@ def _form_flows():
     return {
         "pan": {
             "title": "PAN कार्ड",
-            "url": "https://www.incometax.gov.in/iec/foportal",
+            "url": pan_application_url(),
             "pay_note": "नाम वाले खाने भरे जाएँगे। OTP, कैप्चा और Submit आप करेंगे।",
             "services": (
                 _service("new", "नया PAN", _PAN_FIELDS, (_AADHAAR_DOC, _PHOTO_DOC, _SIGN_DOC)),
@@ -914,6 +1045,9 @@ def _save_learner_choice(form):
         "district": district,
         "vehicle": vehicle,
         "auth": auth,
+        "category": "General",
+        "licence": "Applicant does not hold any Driving",
+        "service": "Apply for Learner Licence",
     }
     session["learner_choices"] = saved
     return True
@@ -1034,6 +1168,10 @@ def register_apply_routes(app):
                 return redirect(url_for(
                     "other_fill_check", form_key=form["key"], service=choice["key"]
                 ))
+            try:
+                open_fee = create_fee(None, slot, "upi", form_key=form["key"])
+            except FillFeeError:
+                open_fee = latest_fee(0, slot, form["key"])
             return render_template_string(
                 """
 <!DOCTYPE html>
@@ -1052,6 +1190,7 @@ def register_apply_routes(app):
 <form method="POST" action="{{ fill_url }}">
 <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
 <input type="hidden" name="service" value="{{ service }}">
+<input type="hidden" name="application_id" value="{{ application_id }}">
 <button class="fb-go" type="submit">फॉर्म भरो</button>
 </form>
 <p>Edge में यह पन्ना खुलेगा: {{ form_url }}</p>
@@ -1067,6 +1206,7 @@ def register_apply_routes(app):
                 service=choice["key"],
                 form_url=form["url"],
                 pay_note=_flow(form["key"])["pay_note"],
+                application_id=(open_fee or {}).get("application_id") or "",
                 learner_choice={
                     "state": picked.get("state", ""),
                     "district": picked.get("district", ""),
@@ -1334,6 +1474,7 @@ def register_apply_routes(app):
             except FillFeeError as exc:
                 error = str(exc)
         settings = fee_settings()
+        checkout = checkout_public(fee)
         return render_template_string(
             PAY_PAGE,
             vacancy=vacancy,
@@ -1345,8 +1486,84 @@ def register_apply_routes(app):
             status=(fee or {}).get("status", "unpaid"),
             start_url=url_for("apply_start", vacancy_id=vacancy_id),
             fill_url=url_for("apply_fill", vacancy_id=vacancy_id),
+            checkout_url=url_for("apply_checkout", vacancy_id=vacancy_id),
+            local_url=url_for("apply_checkout_local", vacancy_id=vacancy_id),
+            event_url=url_for("apply_checkout_event", vacancy_id=vacancy_id),
+            verify_url=url_for("fill_fee_razorpay"),
+            application_id=(fee or {}).get("application_id") or "",
+            checkout=checkout,
+            pay_hi=checkout["hi"],
+            pay_en=checkout["en"],
             error=error,
         )
+
+    @app.post("/apply/<int:vacancy_id>/checkout")
+    def apply_checkout(vacancy_id):
+        gate = _require_login()
+        if gate is not None:
+            return gate
+        slot = _slot()
+        if slot is None or get_vacancy(vacancy_id) is None:
+            return redirect(url_for("vacancies_page"))
+        fee = latest_fee(vacancy_id, slot)
+        if fee is None:
+            try:
+                fee = create_fee(vacancy_id, slot, "upi")
+            except FillFeeError:
+                return redirect(url_for("apply_pay", vacancy_id=vacancy_id))
+        try:
+            create_test_order(fee["id"])
+        except FillFeeError:
+            return redirect(url_for("apply_pay", vacancy_id=vacancy_id))
+        return redirect(url_for("apply_pay", vacancy_id=vacancy_id))
+
+    @app.post("/apply/<int:vacancy_id>/checkout-event")
+    def apply_checkout_event(vacancy_id):
+        gate = _require_login()
+        if gate is not None:
+            return gate
+        slot = _slot()
+        fee = latest_fee(vacancy_id, slot) if slot is not None else None
+        if fee is not None:
+            try:
+                record_checkout_event(fee["id"], request.form.get("event"))
+            except FillFeeError:
+                pass
+        return redirect(url_for("apply_pay", vacancy_id=vacancy_id))
+
+    @app.post("/apply/<int:vacancy_id>/checkout-local")
+    def apply_checkout_local(vacancy_id):
+        gate = _require_login()
+        if gate is not None:
+            return gate
+        if os.environ.get("FORMBHARAT_RAZORPAY_LOCAL_CHECKOUT", "").strip() != "1":
+            return jsonify({"success": False, "error": "Local test checkout is not enabled."}), 404
+        slot = _slot()
+        fee = latest_fee(vacancy_id, slot) if slot is not None else None
+        if fee is None:
+            return redirect(url_for("apply_pay", vacancy_id=vacancy_id))
+        event = str(request.form.get("event") or "")
+        try:
+            if event == "success":
+                record_checkout_event(fee["id"], "verifying")
+                payment_id = f"pay_local_{fee['id']}"
+                secret = os.environ.get("FORMBHARAT_RAZORPAY_KEY_SECRET", "").strip()
+                signature = hmac.new(
+                    secret.encode("utf-8"),
+                    f"{fee.get('provider_order_id')}|{payment_id}".encode("utf-8"),
+                    hashlib.sha256,
+                ).hexdigest()
+                confirm_razorpay_payment(
+                    fee.get("provider_order_id"),
+                    payment_id,
+                    signature,
+                    lookup=payment_lookup,
+                )
+            elif event in {"cancel", "fail"}:
+                record_checkout_event(fee["id"], event)
+        except FillFeeError:
+            pass
+        return redirect(url_for("apply_pay", vacancy_id=vacancy_id))
 
     @app.route("/apply/<int:vacancy_id>/fill", methods=["POST"])
     def apply_fill(vacancy_id):
@@ -1359,18 +1576,35 @@ def register_apply_routes(app):
         slot = _slot()
         if slot is None:
             return redirect(url_for("profile_page"))
-        if latest_fee(vacancy_id, slot) is None:
-            try:
-                create_fee(vacancy_id, slot, "upi")
-            except FillFeeError:
-                pass
+        blocked = _verification_block(slot)
+        if blocked is not None:
+            return blocked
         page_url = _form_page_url(vacancy)
         if not page_url:
             return render_template_string(
                 "<p>इस नोटिस पर फॉर्म का पन्ना नहीं है।</p>"
             ), 400
         try:
-            result = _site_fill(slot, page_url, again=request.form.get("again") == "yes")
+            from app.fill_fee import claim_agent_start
+            again = request.form.get("again") == "yes"
+            application_id = request.form.get("application_id")
+            start_nonce = None
+            if again:
+                claim_agent_start(
+                    application_id, slot, vacancy_id=vacancy_id, continue_existing=True,
+                )
+            else:
+                start_nonce = claim_agent_start(
+                    application_id, slot, vacancy_id=vacancy_id,
+                ).get("start_nonce")
+            result = _site_fill(
+                slot,
+                page_url,
+                again=again,
+                application_id=application_id,
+                vacancy_id=vacancy_id,
+                start_nonce=start_nonce,
+            )
         except SlotAccessError as error:
             return render_template_string("<p>{{ message }}</p>", message=str(error)), 403
         except ValueError as error:
@@ -1378,6 +1612,12 @@ def register_apply_routes(app):
                 "<p>{{ message }}</p><p>Submit नहीं हुआ।</p>",
                 message=str(error),
             ), 400
+        if isinstance(result, dict) and result.get("blocked"):
+            return render_template_string(
+                VERIFICATION_BLOCK_PAGE,
+                report=result.get("verification") or {},
+                profile_url=url_for("profile_page") + "#profile-verification",
+            ), 409
         return _fill_page(result, page_url, url_for("apply_fill", vacancy_id=vacancy_id))
 
     @app.route("/other-fill/<form_key>/fill", methods=["POST"])
@@ -1391,6 +1631,9 @@ def register_apply_routes(app):
         slot = _slot()
         if slot is None:
             return redirect(url_for("profile_page"))
+        blocked = _verification_block(slot)
+        if blocked is not None:
+            return blocked
         service = str(request.form.get("service") or "")
         learner_choice = None
         if form_key == "licence" and service == "learner":
@@ -1400,11 +1643,26 @@ def register_apply_routes(app):
                     "other_fill_check", form_key=form_key, service="learner"
                 ))
         try:
+            from app.fill_fee import claim_agent_start
+            again = request.form.get("again") == "yes"
+            application_id = request.form.get("application_id")
+            start_nonce = None
+            if again:
+                claim_agent_start(
+                    application_id, slot, form_key=form_key, continue_existing=True,
+                )
+            else:
+                start_nonce = claim_agent_start(
+                    application_id, slot, form_key=form_key,
+                ).get("start_nonce")
             result = _site_fill(
                 slot,
                 form["url"],
-                again=request.form.get("again") == "yes",
+                again=again,
                 learner_choice=learner_choice,
+                application_id=application_id,
+                form_key=form_key,
+                start_nonce=start_nonce,
             )
         except SlotAccessError as error:
             return render_template_string("<p>{{ message }}</p>", message=str(error)), 403
@@ -1413,6 +1671,12 @@ def register_apply_routes(app):
                 "<p>{{ message }}</p><p>Submit नहीं हुआ।</p>",
                 message=str(error),
             ), 400
+        if isinstance(result, dict) and result.get("blocked"):
+            return render_template_string(
+                VERIFICATION_BLOCK_PAGE,
+                report=result.get("verification") or {},
+                profile_url=url_for("profile_page") + "#profile-verification",
+            ), 409
         return _fill_page(result, form["url"], url_for("other_fill_site", form_key=form_key))
 
     @app.route("/apply/<int:vacancy_id>/start")
@@ -1641,6 +1905,8 @@ def register_apply_routes(app):
 
     @app.post("/api/fill-fee/razorpay")
     def fill_fee_razorpay():
+        if current_user_id() is None:
+            return jsonify({"success": False, "error": "Login is required."}), 403
         data = request.get_json(silent=True)
         if not isinstance(data, dict):
             return jsonify({"success": False, "error": "Invalid or missing JSON data"}), 400
@@ -1649,7 +1915,13 @@ def register_apply_routes(app):
                 data.get("razorpay_order_id"),
                 data.get("razorpay_payment_id"),
                 data.get("razorpay_signature"),
+                lookup=payment_lookup,
             )
         except FillFeeError as exc:
             return jsonify({"success": False, "error": str(exc)}), 400
-        return jsonify({"success": True, "fee": fee})
+        return jsonify({
+            "success": True,
+            "fee_id": fee["id"],
+            "status": fee["status"],
+            "agent_started": False,
+        })

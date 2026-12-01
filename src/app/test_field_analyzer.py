@@ -194,7 +194,8 @@ def test_legend_does_not_invent_a_father_value():
     field = understand_form(html)["forms"][0]["fields"][0]
 
     assert field["legend"] == "Father Details"
-    assert field["purpose"] == "name"
+    assert field["purpose"] == "father_name"
+    assert field["shared_understanding"]["profile_key"] == "father_name"
     assert "profile_value" not in field
 
 
@@ -228,14 +229,20 @@ def test_rendered_html_can_be_read_again_after_it_changes():
     assert opened["submitted"] is False
 
 
-def test_unspecified_non_english_label_stays_unknown():
-    result = FieldAnalyzer().analyze(
+def test_hindi_father_is_understood_and_an_unrelated_label_stays_unknown():
+    father = FieldAnalyzer().analyze(
         [{"name": "field_1", "label": "पिता का नाम", "type": "text"}]
     )
+    unknown = FieldAnalyzer().analyze(
+        [{"name": "field_2", "label": "पसंदीदा रंग", "type": "text"}]
+    )
 
-    assert result[0]["purpose"] == "unknown"
-    assert result[0]["understanding"] == "unknown"
-    assert "profile_value" not in result[0]
+    assert father[0]["purpose"] == "father_name"
+    assert father[0]["understanding"] == "understood"
+    assert "profile_value" not in father[0]
+    assert unknown[0]["purpose"] == "unknown"
+    assert unknown[0]["understanding"] == "unknown"
+    assert "profile_value" not in unknown[0]
 
 
 def test_unknown():

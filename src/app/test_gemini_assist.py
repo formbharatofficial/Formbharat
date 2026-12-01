@@ -91,7 +91,7 @@ def test_missing_key_does_not_call_the_network(monkeypatch):
     assert name["matched"] is True
 
 
-def test_a_relation_box_keeps_the_father_when_the_model_says_name():
+def test_an_ambiguous_relation_box_is_not_mapped_to_the_father():
     box = _field(id="rel_first", label="", placeholder="FIRST NAME", group="Relation")
 
     def ask(kind, fields, keys):
@@ -106,5 +106,6 @@ def test_a_relation_box_keeps_the_father_when_the_model_says_name():
         ask=ask,
     )
 
-    assert box["profile_key"] == "father_name"
-    assert box["profile_value"] == "gulab"
+    assert box.get("profile_key") is None
+    assert box.get("profile_value") is None
+    assert box["matched"] is False

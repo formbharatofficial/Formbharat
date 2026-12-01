@@ -32,12 +32,12 @@ def test_payment_login_and_invented_values_are_refused():
     assert next_action(
         {"controls": [{"label": "Pay now"}]},
         ask=ask,
-    )["reason"] == "user_only"
+    )["action"] == "stop"
 
     def login(prompt):
         return {"action": "click", "target": "Login"}
 
-    assert next_action({"controls": [{"label": "Login"}]}, ask=login)["reason"] == "user_only"
+    assert next_action({"controls": [{"label": "Login", "kind": "a", "href": "/login"}]}, ask=login)["action"] == "stop"
 
     def invent(prompt):
         return {"action": "type", "target": "Name", "profile_key": "name", "value": "Someone Else"}
@@ -49,10 +49,14 @@ def test_payment_login_and_invented_values_are_refused():
 def test_a_saved_name_key_can_be_typed():
     def ask(prompt):
         assert "Asha" not in prompt
+        assert "9876543210" not in prompt
+        assert "1234 5678 9012" not in prompt
         return {"action": "type", "target": "Name of the Applicant", "profile_key": "name"}
 
     action = next_action(
-        {"controls": [{"label": "Name of the Applicant"}]},
+        {"text": "Applicant 1234 5678 9012", "controls": [
+            {"label": "Name of the Applicant", "kind": "input", "type": "text", "value": "9876543210"},
+        ]},
         {"name": "Asha Singh"},
         ask=ask,
     )
@@ -69,7 +73,7 @@ def test_contactless_service_buttons_are_not_clicked():
         return {"action": "click", "target": "ISSUE OF LEARNERS LICENCE"}
 
     action = next_action(
-        {"controls": [{"label": "ISSUE OF LEARNERS LICENCE"}], "text": "services"},
+        {"controls": [{"label": "ISSUE OF LEARNERS LICENCE", "kind": "a", "href": "/issue"}], "text": "services"},
         ask=ask,
     )
 

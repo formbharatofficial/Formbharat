@@ -40,10 +40,19 @@ def save_verified_profile(data, profile_id=1, verified=False):
 
     init_verified_profile_db()
 
+    from app.profile_crypto import (
+        require_encryption_for_write,
+        seal_verified_payload,
+    )
+
+    require_encryption_for_write()
+
     clean = dict(PROFILE_DEFAULTS)
     for field in PROFILE_FIELDS:
         if field in data and data[field] not in (None, ""):
             clean[field] = str(data[field]).strip()
+
+    sealed = seal_verified_payload(json.dumps(clean, ensure_ascii=False))
 
     conn = sqlite3.connect(DB_PATH)
     try:
@@ -58,7 +67,7 @@ def save_verified_profile(data, profile_id=1, verified=False):
                 verified_at=excluded.verified_at
         """, (
             profile_id,
-            json.dumps(clean, ensure_ascii=False),
+            sealed,
             1 if verified else 0,
             1 if verified else 0,
         ))
@@ -70,6 +79,8 @@ def save_verified_profile(data, profile_id=1, verified=False):
 def get_verified_profile(profile_id=1):
     _validate_profile_id(profile_id)
     init_verified_profile_db()
+
+    from app.profile_crypto import reveal_verified_payload
 
     conn = sqlite3.connect(DB_PATH)
     try:
@@ -85,7 +96,7 @@ def get_verified_profile(profile_id=1):
         return None
 
     try:
-        data = json.loads(row[0])
+        data = json.loads(reveal_verified_payload(row[0]))
     except (TypeError, json.JSONDecodeError):
         return None
 

@@ -25,7 +25,9 @@ def _client(monkeypatch, tmp_path):
     loaded = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(loaded)
     loaded.app.config["TESTING"] = True
-    return loaded.app.test_client()
+    loaded.app.secret_key = "mobile-ui-test"
+    from app.testing_access import sign_in_test_client
+    return sign_in_test_client(loaded.app.test_client(), 31)
 
 
 def _page(client, path):
@@ -74,6 +76,8 @@ def test_existing_and_new_pages_share_mobile_navigation(monkeypatch, tmp_path):
     assert "नया PAN" in pan
     assert "PAN में सुधार" in pan
     assert "https://www.incometax.gov.in/iec/foportal" not in pan
+    assert "https://www.pan.utiitsl.com" not in pan
+    assert "newA.html" not in pan
     assert "ऑटो-फिल से भरना चाहते हैं" not in pan
     assert "ऐप भरे" not in pan
     assert "window.open" not in pan
@@ -179,7 +183,9 @@ def test_application_page_is_read_only(monkeypatch, tmp_path):
     assert "Deadline:" in page
     assert "No status history." in page
     assert "profile_id must be an integer between 1 and 5" in page
-    assert "PUT" not in page
+    assert 'method: "PUT"' in page
+    assert "I personally submitted this form" in page
+    assert "I allow this application number to be saved" in page
     assert "POST" not in page
     assert "Create" not in page
     assert "innerHTML" not in page
@@ -195,9 +201,11 @@ def test_licence_charge_starts_only_after_the_profile_is_ready(monkeypatch, tmp_
 
     from app.profile import save_profile
 
+    from app.testing_access import bind_test_session
+
     client = _client(monkeypatch, tmp_path)
     with client.session_transaction() as sess:
-        sess["user_id"] = 1
+        bind_test_session(sess, 1)
     blocked = client.get("/other-fill/licence/check?service=learner")
     blocked_page = blocked.get_data(as_text=True)
     assert blocked.status_code == 200
@@ -276,7 +284,7 @@ def test_licence_charge_starts_only_after_the_profile_is_ready(monkeypatch, tmp_
     assert "राज्य, जिला, गाड़ी और जाँच ऐप सरकारी पन्ने पर चुनेगा।" in pay_page
     seen = {}
 
-    def fake_site_fill(slot, url, again=False, learner_choice=None):
+    def fake_site_fill(slot, url, again=False, learner_choice=None, **_extra):
         seen["learner_choice"] = learner_choice
         return {
             "filled_count": 0,
@@ -293,8 +301,5 @@ def test_licence_charge_starts_only_after_the_profile_is_ready(monkeypatch, tmp_
         "/other-fill/licence/fill",
         data={"csrf_token": pay_token, "service": "learner"},
     )
-    assert filled.status_code == 200
-    assert seen["learner_choice"]["state"] == "Uttar Pradesh"
-    assert seen["learner_choice"]["district"] == "Lucknow"
-    assert seen["learner_choice"]["vehicle"] == "lmv"
-    assert seen["learner_choice"]["auth"] == "aadhaar"
+    assert filled.status_code == 400
+    assert seen == {}

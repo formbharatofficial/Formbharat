@@ -91,17 +91,17 @@ def _png(width, height):
     return buffer.getvalue()
 
 
-def _store(connection, storage, doc_type, filename, data):
+def _store(connection, storage, doc_type, filename, data, verified=0):
     path = storage / filename
     path.write_bytes(data)
     connection.execute(
         """
         INSERT INTO documents (
             profile_id, doc_type, original_filename, storage_path,
-            created_at, updated_at, document_reference
-        ) VALUES (1, ?, ?, ?, 't', 't', ?)
+            verified, created_at, updated_at, document_reference
+        ) VALUES (1, ?, ?, ?, ?, 't', 't', ?)
         """,
-        (doc_type, filename, str(path), f"DOC-{doc_type.upper()}"),
+        (doc_type, filename, str(path), verified, f"DOC-{doc_type.upper()}"),
     )
     return path
 
@@ -162,6 +162,7 @@ def test_edge_fills_one_local_page_and_only_opens_the_next_page_when_asked(tmp_p
     from app import document_vault, profile, verified_profile
     from app.browser import BrowserSession
     from app.rendered_assist import assist_verified_profile
+    from app.test_payment_support import grant_paid, signed_in
 
     database = tmp_path / "formbharat.db"
     storage = tmp_path / "documents"
@@ -176,10 +177,10 @@ def test_edge_fills_one_local_page_and_only_opens_the_next_page_when_asked(tmp_p
     identity = b"%PDF-1.4\n1 0 obj\n<<>>\nendobj\ntrailer\n<<>>\n%%EOF"
     document_vault.init_db()
     connection = sqlite3.connect(database)
-    photo_path = _store(connection, storage, "photo", "face.png", photo)
-    signature_path = _store(connection, storage, "signature", "sign.png", signature)
-    identity_path = _store(connection, storage, "identity", "proof.pdf", identity)
-    _store(connection, storage, "aadhaar", "aadhaar.png", _png(400, 400))
+    photo_path = _store(connection, storage, "photo", "face.png", photo, verified=1)
+    signature_path = _store(connection, storage, "signature", "sign.png", signature, verified=1)
+    identity_path = _store(connection, storage, "identity", "proof.pdf", identity, verified=1)
+    _store(connection, storage, "aadhaar", "aadhaar.png", _png(400, 400), verified=0)
     connection.commit()
     connection.close()
     photo_stamp = photo_path.stat().st_mtime_ns
@@ -190,9 +191,16 @@ def test_edge_fills_one_local_page_and_only_opens_the_next_page_when_asked(tmp_p
     page_two = tmp_path / "page-two.html"
     page_one.write_text(PAGE_ONE, encoding="utf-8")
     page_two.write_text(PAGE_TWO, encoding="utf-8")
+    page_one_url = page_one.as_uri()
+    page_two_url = page_two.as_uri()
     session = BrowserSession()
+    login = signed_in(1)
+    login.__enter__()
     try:
-        unverified = assist_verified_profile(session, page_one.as_uri(), 1)
+        first_id = grant_paid(monkeypatch, database)
+        unverified = assist_verified_profile(
+            session, page_one_url, 1, application_id=first_id, vacancy_id=1,
+        )
         blank = _snapshot(session._page)
         assert unverified["verified_profile"] is False
         assert unverified["filled"] == []
@@ -202,7 +210,39 @@ def test_edge_fills_one_local_page_and_only_opens_the_next_page_when_asked(tmp_p
         assert blank["submitted"] is False
 
         verified_profile.save_verified_profile(PROFILE, profile_id=1, verified=True)
-        assisted = assist_verified_profile(session, page_one.as_uri(), 1)
+        second_id = grant_paid(monkeypatch, database)
+        waiting = assist_verified_profile(
+            session, page_one_url, 1, application_id=second_id, vacancy_id=1,
+        )
+        waiting_files = {item["field"]: item for item in waiting["attachments"]}
+        assert waiting_files["photo"]["status"] == "needs_user"
+        assert waiting_files["photo"]["reason"] == "consent_required"
+        from app.form_workflow import WorkflowSession
+        if not isinstance(session.workflow_session, WorkflowSession):
+            session.workflow_session = WorkflowSession()
+        document_ids = {}
+        connection = sqlite3.connect(database)
+        try:
+            for doc_type, document_id in connection.execute(
+                "SELECT doc_type, id FROM documents WHERE profile_id = 1 AND verified = 1"
+            ):
+                document_ids[doc_type] = document_id
+        finally:
+            connection.close()
+        for field_id, doc_type in (
+            ("photo", "photo"),
+            ("signature", "signature"),
+            ("identity", "identity"),
+            ("png_only", "photo"),
+            ("tiny_photo", "photo"),
+        ):
+            session.workflow_session.grant_attachment(
+                page_one_url, {"id": field_id}, document_ids[doc_type], 1,
+            )
+        assisted = assist_verified_profile(
+            session, page_one_url, 1, reread=True,
+            application_id=second_id, vacancy_id=1,
+        )
         live = _snapshot(session._page)
         by_field = {item["field"]: item for item in assisted["attachments"]}
 
@@ -238,7 +278,7 @@ def test_edge_fills_one_local_page_and_only_opens_the_next_page_when_asked(tmp_p
         assert live["captcha"] == ""
         assert live["fee"] == ""
         assert live["submitted"] is False
-        assert live["href"] == page_one.as_uri()
+        assert live["href"] == page_one_url
 
         assert by_field["photo"]["status"] == "attached"
         assert by_field["photo"]["doc_type"] == "photo"
@@ -272,22 +312,28 @@ def test_edge_fills_one_local_page_and_only_opens_the_next_page_when_asked(tmp_p
         assert signature_path.stat().st_mtime_ns == signature_stamp
         assert identity_path.stat().st_mtime_ns == identity_stamp
 
-        reread = assist_verified_profile(session, page_two.as_uri(), 1, reread=True)
+        reread = assist_verified_profile(
+            session, page_two_url, 1, reread=True,
+            application_id=second_id, vacancy_id=1,
+        )
         stayed = _snapshot(session._page)
         reread_filled = {item["field"] for item in reread["filled"]}
-        assert session.url == page_one.as_uri()
-        assert stayed["href"] == page_one.as_uri()
+        assert session.url == page_one_url
+        assert stayed["href"] == page_one_url
         assert stayed["state"] is None
         assert stayed["full_name"] == "Sunil Kumar"
         assert "state" not in reread_filled
         assert "full_name" in reread_filled
 
-        second = assist_verified_profile(session, page_two.as_uri(), 1)
+        third_id = grant_paid(monkeypatch, database)
+        second = assist_verified_profile(
+            session, page_two_url, 1, application_id=third_id, vacancy_id=1,
+        )
         page_two_live = _snapshot(session._page)
         second_filled = {item["field"]: item["value"] for item in second["filled"]}
         assert second["submitted"] is False
         assert second_filled == {"state": "Uttar Pradesh", "district": "Prayagraj"}
-        assert page_two_live["href"] == page_two.as_uri()
+        assert page_two_live["href"] == page_two_url
         assert page_two_live["state"] == "Uttar Pradesh"
         assert page_two_live["district"] == "Prayagraj"
         assert page_two_live["notes"] == ""
@@ -295,3 +341,4 @@ def test_edge_fills_one_local_page_and_only_opens_the_next_page_when_asked(tmp_p
         assert page_two_live["submitted"] is False
     finally:
         session.close()
+        login.__exit__(None, None, None)

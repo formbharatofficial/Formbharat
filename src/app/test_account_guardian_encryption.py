@@ -1,4 +1,3 @@
-import hashlib
 import os
 import sqlite3
 from pathlib import Path
@@ -69,6 +68,47 @@ def test_register_does_not_claim_a_legacy_slot(monkeypatch, tmp_path):
     assert profile_owner(1) is None
     assert hidden.status_code == 403
     assert "Existing User" not in hidden.get_data(as_text=True)
+
+
+def test_new_account_opens_empty_slot_when_slot_one_is_legacy(monkeypatch, tmp_path):
+    client = _account_client(monkeypatch, tmp_path)
+    profile.save_profile({"name": "Legacy Owner", "mobile": "9000000001"}, 1)
+    assert profile_owner(1) is None
+
+    registered = client.post("/api/account/register", json={
+        "email": "fresh@example.com",
+        "password": PASSWORD,
+        "full_name": "Fresh User",
+        "mobile": "9000000002",
+    })
+    assert registered.status_code == 200
+
+    page = client.get("/profile")
+    assert page.status_code == 200
+    body = page.get_data(as_text=True)
+    assert "Legacy Owner" not in body
+    assert "This profile belongs to another account" not in body
+    assert profile_owner(1) is None
+    assert profile_owner(2) is not None
+
+    saved = client.post("/profile", data={
+        "name": "Fresh User",
+        "email": "fresh@example.com",
+        "mobile": "9000000002",
+        "country": "in",
+        "csrf_token": "test",
+    }, follow_redirects=True)
+    # CSRF may block POST; Active Profile ownership must still stay on slot 2.
+    assert profile_owner(2) is not None
+    assert profile_owner(1) is None
+
+    other = _account_client(monkeypatch, tmp_path)
+    other.post("/api/account/register", json={
+        "email": "other@example.com",
+        "password": PASSWORD,
+    })
+    denied = other.get("/api/profile/2")
+    assert denied.status_code == 403
 
 
 def test_empty_slot_claim_requires_code_and_stays_private(monkeypatch, tmp_path):
@@ -167,9 +207,15 @@ def test_confirmed_adopt_attaches_only_that_legacy_profile(monkeypatch, tmp_path
         "confirm_adopt": "yes",
     })
     assert stolen.status_code == 403
-    hidden = other.get("/profile")
+    # Other account gets its own blank slot — never the adopted legacy profile.
+    own_page = other.get("/profile")
+    assert own_page.status_code == 200
+    assert "Existing User" not in own_page.get_data(as_text=True)
+    hidden = other.get("/api/profile/1")
     assert hidden.status_code == 403
     assert "Existing User" not in hidden.get_data(as_text=True)
+    assert profile_owner(1) != profile_owner(2)
+    assert profile_owner(2) is not None
 
 
 def test_missing_key_blocks_required_upload_and_legacy_file_stays(monkeypatch, tmp_path):
@@ -208,12 +254,43 @@ def test_new_file_is_encrypted_and_ocr_temp_is_removed(monkeypatch, tmp_path):
     assert stored.startswith(document_encryption.MAGIC)
     assert PNG not in stored
     assert document_encryption.read_for_ocr(path, reader) == "Name: Asha"
-    assert seen and not os.path.exists(seen[0])
+    assert seen and seen[0].lower().endswith(".png")
+    assert not os.path.exists(seen[0])
+    from app.document_ocr import readable_suffix
+    assert readable_suffix(r"vault\.abc.file.png.upload") == ".png"
     protected = document_encryption.protect_text("Name: Asha")
     assert protected.startswith(document_encryption.TEXT_PREFIX)
     assert "Asha" not in protected
     assert document_encryption.reveal_text(protected) == "Name: Asha"
     assert document_encryption.reveal_text('{"name": "Asha"}') == '{"name": "Asha"}'
+
+
+def test_required_encryption_hides_legacy_ocr_and_keeps_prefixed_text(monkeypatch):
+    protected = None
+    monkeypatch.setenv("FORMBHARAT_DOCUMENT_KEY", _key())
+    monkeypatch.delenv("FORMBHARAT_REQUIRE_DOCUMENT_ENCRYPTION", raising=False)
+    protected = document_encryption.protect_text("Readable OCR")
+
+    monkeypatch.setenv("FORMBHARAT_REQUIRE_DOCUMENT_ENCRYPTION", "1")
+    assert document_encryption.reveal_text(protected) == "Readable OCR"
+    assert document_encryption.reveal_text("Legacy OCR secret") == ""
+    assert document_encryption.reveal_text('{"pan_number": "ABCDE1234F"}') == ""
+    assert not document_encryption.reveal_text("Legacy OCR secret").startswith(
+        document_encryption.TEXT_PREFIX
+    )
+
+    monkeypatch.delenv("FORMBHARAT_DOCUMENT_KEY", raising=False)
+    assert document_encryption.reveal_text(protected) == ""
+    assert document_encryption.reveal_text("Legacy OCR secret") == ""
+    try:
+        document_encryption.protect_text("Name: Asha")
+        assert False, "missing key should reject new text"
+    except document_encryption.DocumentStorageError:
+        pass
+
+    monkeypatch.setenv("FORMBHARAT_DOCUMENT_KEY", "not-a-valid-document-key")
+    assert document_encryption.reveal_text(protected) == ""
+    assert document_encryption.reveal_text("Legacy OCR secret") == ""
 
 
 def test_guardian_is_filled_only_from_a_verified_separate_value(monkeypatch, tmp_path):
@@ -239,59 +316,132 @@ def test_guardian_is_filled_only_from_a_verified_separate_value(monkeypatch, tmp
     assert separate["filled"][0]["value"] == "Test Guardian"
 
     from app import verified_profile
+    from flask import Flask, session
     database = tmp_path / "verified.db"
     monkeypatch.setattr(profile, "DB_PATH", database)
     monkeypatch.setattr(verified_profile, "DB_PATH", database)
     from app import document_vault
     monkeypatch.setattr(document_vault, "DB_PATH", str(database))
     monkeypatch.setattr(document_vault, "STORAGE_DIR", str(tmp_path / "documents"))
+    profile.save_profile({}, 1)
+    connection = sqlite3.connect(database)
+    connection.execute("UPDATE profile SET owner_user_id = 11 WHERE id = 1")
+    connection.commit()
+    connection.close()
+    app = Flask(__name__)
+    app.secret_key = "guardian-test"
+    request_context = app.test_request_context("/")
+    request_context.push()
+    from app.testing_access import bind_test_session
+    bind_test_session(session, 11)
     verified_profile.save_verified_profile(
         {"name": "Sunil Kumar", "guardian_name": "Test Guardian"},
         profile_id=1,
         verified=False,
     )
-    unverified = assist_verified_profile(_Opener(html), _file_url(tmp_path), 1)
+    from app.test_payment_support import grant_paid
+    unverified_id = grant_paid(monkeypatch, database, user_id=11)
+    unverified = assist_verified_profile(
+        _Opener(html), _file_url(tmp_path), 1,
+        application_id=unverified_id, vacancy_id=1,
+    )
     verified_profile.save_verified_profile(
         {"name": "Sunil Kumar", "guardian_name": "Test Guardian"},
         profile_id=1,
         verified=True,
     )
-    verified = assist_verified_profile(_Opener(html), _file_url(tmp_path), 1)
+    verified_id = grant_paid(monkeypatch, database, user_id=11)
+    verified = assist_verified_profile(
+        _Opener(html), _file_url(tmp_path), 1,
+        application_id=verified_id, vacancy_id=1,
+    )
+    request_context.pop()
 
     assert unverified["filled"] == []
     assert verified["filled"][0]["value"] == "Test Guardian"
 
 
-def test_repository_database_copy_migrates_without_changing_original(tmp_path, monkeypatch):
-    source = Path(__file__).resolve().parents[2] / "formbharat.db"
-    documents = source.parent / "documents"
-    original = source.read_bytes()
-    original_hash = hashlib.sha256(original).hexdigest()
-    documents_mtime = documents.stat().st_mtime_ns
-    copy_path = tmp_path / "formbharat.db"
-    copy_path.write_bytes(original)
-    connection = sqlite3.connect(copy_path)
-    before = connection.execute(
-        "SELECT id, name, father_name, mother_name FROM profile"
+def _legacy_profile_database(tmp_path):
+    """An old profile table: no guardian column, no owner column, no id limit."""
+    database = tmp_path / "legacy.db"
+    connection = sqlite3.connect(database)
+    connection.execute(
+        """
+        CREATE TABLE profile (
+            id INTEGER PRIMARY KEY,
+            name TEXT NOT NULL DEFAULT '',
+            father_name TEXT NOT NULL DEFAULT '',
+            mother_name TEXT NOT NULL DEFAULT ''
+        )
+        """
+    )
+    connection.executemany(
+        "INSERT INTO profile (id, name, father_name, mother_name) VALUES (?, ?, ?, ?)",
+        [
+            (1, "Asha Singh", "Ajit Singh", "Sunita Devi"),
+            (2, "Ravi Kumar", "Mohan Lal", ""),
+        ],
+    )
+    connection.commit()
+    connection.close()
+    return database
+
+
+def _profile_rows(database):
+    connection = sqlite3.connect(database)
+    rows = connection.execute(
+        """
+        SELECT id, name, father_name, mother_name, guardian_name, email, country, owner_user_id
+        FROM profile ORDER BY id
+        """
     ).fetchall()
     connection.close()
+    return rows
 
-    monkeypatch.setattr(profile, "DB_PATH", copy_path)
+
+_MIGRATED_ROWS = [
+    (1, "Asha Singh", "Ajit Singh", "Sunita Devi", "", "", "in", None),
+    (2, "Ravi Kumar", "Mohan Lal", "", "", "", "in", None),
+]
+
+
+def test_synthetic_old_schema_migration_adds_defaults_and_keeps_rows(tmp_path, monkeypatch):
+    database = _legacy_profile_database(tmp_path)
+    monkeypatch.setattr(profile, "DB_PATH", database)
+
     profile.init_db()
 
-    connection = sqlite3.connect(copy_path)
-    after = connection.execute(
-        """
-        SELECT id, name, father_name, mother_name, guardian_name, owner_user_id
-        FROM profile
-        """
-    ).fetchall()
-    connection.close()
+    assert _profile_rows(database) == _MIGRATED_ROWS
 
-    assert [(row[0], row[1], row[2], row[3]) for row in after] == before
-    assert all(row[4] == "" and row[5] is None for row in after)
-    assert hashlib.sha256(source.read_bytes()).hexdigest() == original_hash
-    assert documents.stat().st_mtime_ns == documents_mtime
+
+def test_repeating_the_profile_migration_keeps_the_same_rows(tmp_path, monkeypatch):
+    database = _legacy_profile_database(tmp_path)
+    monkeypatch.setattr(profile, "DB_PATH", database)
+
+    profile.init_db()
+    profile.init_db()
+
+    assert _profile_rows(database) == _MIGRATED_ROWS
+
+
+def test_profile_migration_never_opens_the_real_database(tmp_path, monkeypatch):
+    database = _legacy_profile_database(tmp_path)
+    real = Path(__file__).resolve().parents[2] / "formbharat.db"
+    opened = []
+    original = sqlite3.connect
+
+    def guard(path, *args, **kwargs):
+        opened.append(os.path.abspath(str(path)))
+        if os.path.abspath(str(path)) == os.path.abspath(real):
+            raise AssertionError("the real database was opened")
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(sqlite3, "connect", guard)
+    monkeypatch.setattr(profile, "DB_PATH", database)
+    profile.init_db()
+
+    assert opened
+    assert opened == [os.path.abspath(database)] * len(opened)
 
 
 def test_signed_in_profile_page_opens_a_blank_slot(monkeypatch, tmp_path):
@@ -305,7 +455,9 @@ def test_signed_in_profile_page_opens_a_blank_slot(monkeypatch, tmp_path):
     page = client.get("/profile")
     text = page.get_data(as_text=True)
 
-    assert page.status_code == 403
+    # Legacy slot 1 stays locked; signed-in account receives the next blank slot.
+    assert page.status_code == 200
     assert "Existing User" not in text
+    assert "This profile belongs to another account" not in text
     assert profile_owner(1) is None
-    assert profile_owner(2) is None
+    assert profile_owner(2) is not None

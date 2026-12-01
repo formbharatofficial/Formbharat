@@ -189,6 +189,25 @@ def test_fieldset_legend_is_kept_without_changing_the_field():
     assert structure["forms"][0]["user_controls"][0]["control"] == "user"
 
 
+def test_a_label_before_an_input_is_kept_ahead_of_an_example_placeholder():
+    reader = FormReader()
+    html = """
+    <form>
+      <label class="form-label">2. Candidate Name (As per Matriculation Certificate)*</label>
+      <input type="text" placeholder="e.g. Asha Kumari">
+      <label class="form-label">a. Verify Candidate Name*</label>
+      <input type="text">
+      <label class="form-label">1.1. Enter Your Aadhaar Details (UID / VID)*</label>
+      <input type="text" placeholder="e.g. 526262627262">
+    </form>
+    """
+    labels = [field["label"] for field in reader.read(html)]
+    assert labels[0].startswith("2. Candidate Name")
+    assert labels[1].startswith("a. Verify Candidate Name")
+    assert "Aadhaar" in labels[2]
+    assert "526262627262" not in labels[2]
+
+
 def test_a_relation_row_keeps_its_own_caption():
     reader = FormReader()
     html = """

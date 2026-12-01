@@ -1,7 +1,7 @@
 from app.profile_parts import assigned_key, suggest, written_value
 
 
-def match_profile_to_fields(fields, profile):
+def match_profile_to_fields(fields, profile, documents=None):
     """
     Form fields ko saved user profile se safely match karta hai.
 
@@ -274,30 +274,50 @@ def match_profile_to_fields(fields, profile):
             result.append(item)
             continue
 
-        hinted = suggest(item, profile)
-        if hinted:
-            item.update(hinted)
-            result.append(item)
-            continue
+        from app.field_understanding import understand_field
 
+        understanding = understand_field(
+            item,
+            profile=profile if isinstance(profile, dict) else None,
+            documents=documents,
+        )
+        item["shared_understanding"] = understanding
         matched_key = None
         match_confidence = "low"
-
-        # --------------------------------------------------
-        # EXACT MATCH
-        # --------------------------------------------------
-
-        for profile_key, names in aliases.items():
-
-            if (
-                field_id in names
-                or name in names
-                or label in names
-                or placeholder in names
-            ):
-                matched_key = profile_key
+        if understanding.get("decides"):
+            if understanding.get("profile_key") and not understanding.get("ambiguous"):
+                matched_key = understanding.get("profile_key")
                 match_confidence = "high"
-                break
+            else:
+                item["profile_key"] = None
+                item["profile_value"] = None
+                item["matched"] = False
+                item["match_confidence"] = understanding.get("match_confidence") or "low"
+                item["reason"] = understanding.get("reason") or ""
+                result.append(item)
+                continue
+
+        if matched_key is None:
+            hinted = suggest(item, profile)
+            if hinted:
+                item.update(hinted)
+                if "shared_understanding" not in item:
+                    item["shared_understanding"] = understanding
+                result.append(item)
+                continue
+
+        if matched_key is None:
+            for profile_key, names in aliases.items():
+
+                if (
+                    field_id in names
+                    or name in names
+                    or label in names
+                    or placeholder in names
+                ):
+                    matched_key = profile_key
+                    match_confidence = "high"
+                    break
 
         # --------------------------------------------------
         # SAFE FALLBACK MATCH
@@ -363,8 +383,20 @@ def match_profile_to_fields(fields, profile):
                 result.append(item)
                 continue
 
-        if matched_key:
-            matched_key = assigned_key(item, matched_key)
+        if matched_key and match_confidence == "high":
+            matched_key = assigned_key(
+                item,
+                matched_key,
+                profile if isinstance(profile, dict) else None,
+            )
+            if not matched_key and item.get("shared_understanding", {}).get("reason"):
+                item["profile_key"] = None
+                item["profile_value"] = None
+                item["matched"] = False
+                item["match_confidence"] = item["shared_understanding"].get("match_confidence") or "low"
+                item["reason"] = item["shared_understanding"].get("reason") or ""
+                result.append(item)
+                continue
 
         if (
             matched_key
@@ -394,5 +426,22 @@ def match_profile_to_fields(fields, profile):
             item["match_confidence"] = "low"
 
         result.append(item)
+
+    from app.field_understanding import both_places_present
+
+    if both_places_present(result):
+        for item in result:
+            if item.get("profile_key") != "address" or item.get("matched") is not True:
+                continue
+            text = " ".join(
+                str(item.get(key) or "") for key in ("label", "legend", "group")
+            ).lower()
+            if "office" not in text and "resid" not in text:
+                continue
+            item["profile_key"] = None
+            item["profile_value"] = None
+            item["matched"] = False
+            item["match_confidence"] = "low"
+            item["reason"] = "residence and office are both on the page, so the one saved address was not copied"
 
     return result

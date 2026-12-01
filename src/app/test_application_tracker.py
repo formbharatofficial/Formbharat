@@ -69,7 +69,11 @@ def test_list_applications_by_profile_and_status(tmp_path, monkeypatch):
     _use_db(tmp_path, monkeypatch)
 
     first = tracker.create_application(1, "First Exam")
-    tracker.create_application(1, "Second Exam", status="submitted")
+    with pytest.raises(ValueError, match="explicit confirmation"):
+        tracker.create_application(1, "Skipped Exam", status="submitted")
+    second = tracker.create_application(1, "Second Exam", status="in_progress")
+    confirmed = tracker.confirm_user_submission(second["id"], confirmed=True)
+    assert confirmed["status"] == "submitted"
     tracker.create_application(2, "Other Profile")
 
     listed = tracker.list_applications(1)
@@ -91,12 +95,22 @@ def test_status_change_is_stored_in_history(tmp_path, monkeypatch):
         "in_progress",
         note="Started filling",
     )
-    submitted = tracker.update_application_status(item["id"], "submitted")
-    unchanged = tracker.update_application_status(item["id"], "submitted")
+    with pytest.raises(ValueError, match="explicit confirmation"):
+        tracker.update_application_status(item["id"], "submitted")
+    with pytest.raises(ValueError, match="explicit confirmation"):
+        tracker.update_application_status(item["id"], "submitted", actor="user")
+    with pytest.raises(ValueError, match="cannot mark"):
+        tracker.update_application_status(item["id"], "submitted", actor="assisted")
+    with pytest.raises(ValueError, match="cannot mark"):
+        tracker.update_application_status(item["id"], "submitted", actor="system")
+    submitted = tracker.confirm_user_submission(item["id"], confirmed=True)
+    before = tracker.list_application_history(item["id"])
+    unchanged = tracker.confirm_user_submission(item["id"], confirmed=True)
 
     assert updated["status"] == "in_progress"
     assert submitted["status"] == "submitted"
-    assert unchanged == submitted
+    assert unchanged["status"] == "submitted"
+    assert len(tracker.list_application_history(item["id"])) == len(before)
     assert tracker.update_application_status(999999, "draft") is None
 
     history = tracker.list_application_history(item["id"])
@@ -106,4 +120,4 @@ def test_status_change_is_stored_in_history(tmp_path, monkeypatch):
         "submitted",
     ]
     assert history[1]["note"] == "Started filling"
-    assert history[2]["note"] == ""
+    assert history[2]["note"] == "User confirmed their own submission"

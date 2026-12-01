@@ -5,8 +5,10 @@ from app.fill_fee import FEE_PAISE, FillFeeError, create_fee, has_paid_fee, late
 
 
 def _app(monkeypatch, tmp_path):
+    from app import profile
     database = tmp_path / "formbharat.db"
     monkeypatch.setattr(vacancy, "DB_PATH", database)
+    monkeypatch.setattr(profile, "DB_PATH", database)
     monkeypatch.setattr(fill_fee, "_db_path", lambda: database)
     vacancy.init_vacancy_db()
     fill_fee.init_fill_fee_db()
@@ -62,11 +64,15 @@ def test_upi_link_asks_for_the_current_fee_and_stays_unpaid(monkeypatch, tmp_pat
 
 
 def test_razorpay_confirm_rejects_a_bad_signature(monkeypatch, tmp_path):
-    _app(monkeypatch, tmp_path)
+    app = _app(monkeypatch, tmp_path)
     monkeypatch.setenv("FORMBHARAT_RAZORPAY_KEY_SECRET", "super-secret")
-    try:
-        fill_fee.confirm_razorpay_payment("order_1", "pay_1", "bad")
-    except FillFeeError as error:
-        assert str(error) == "Payment signature was rejected."
-    else:
-        raise AssertionError("bad signature was accepted")
+    with app.test_request_context("/"):
+        from flask import session
+        from app.testing_access import bind_test_session
+        bind_test_session(session, 1)
+        try:
+            fill_fee.confirm_razorpay_payment("order_1", "pay_1", "bad")
+        except FillFeeError as error:
+            assert str(error) == "Payment signature was rejected."
+        else:
+            raise AssertionError("bad signature was accepted")

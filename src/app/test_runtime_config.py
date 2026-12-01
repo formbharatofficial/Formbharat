@@ -9,7 +9,16 @@ from pathlib import Path
 
 import pytest
 
-from app.runtime_config import database_path, gemini_api_key, load_env_file, load_settings, storage_dir
+from app.runtime_config import (
+    ProductionConfigurationError,
+    database_path,
+    gemini_api_key,
+    load_env_file,
+    load_settings,
+    production_configuration_errors,
+    require_production_configuration,
+    storage_dir,
+)
 
 
 REPO = Path(__file__).resolve().parents[2]
@@ -87,6 +96,63 @@ def _load_main(module_name):
     return loaded
 
 
+def _ready_production(monkeypatch, tmp_path):
+    monkeypatch.setenv("FORMBHARAT_ENV", "production")
+    monkeypatch.setenv("HOST", "127.0.0.1")
+    monkeypatch.setenv("FORMBHARAT_DATABASE_PATH", str(tmp_path / "app.db"))
+    monkeypatch.setenv("FORMBHARAT_STORAGE_DIR", str(tmp_path / "files"))
+    monkeypatch.setenv("FORMBHARAT_SECRET_KEY", "production-test-secret-key-32chars")
+    monkeypatch.setenv("FORMBHARAT_DOCUMENT_KEY", "11" * 32)
+    monkeypatch.setenv("FORMBHARAT_REQUIRE_DOCUMENT_ENCRYPTION", "1")
+    monkeypatch.setenv("FORMBHARAT_RAZORPAY_KEY_ID", "")
+    monkeypatch.setenv("FORMBHARAT_RAZORPAY_KEY_SECRET", "")
+
+
+def test_development_does_not_require_production_settings(monkeypatch):
+    monkeypatch.delenv("FORMBHARAT_ENV", raising=False)
+    monkeypatch.delenv("FORMBHARAT_SECRET_KEY", raising=False)
+    monkeypatch.delenv("FORMBHARAT_DOCUMENT_KEY", raising=False)
+    monkeypatch.delenv("FORMBHARAT_REQUIRE_DOCUMENT_ENCRYPTION", raising=False)
+
+    assert production_configuration_errors() == []
+
+
+def test_production_refuses_the_repository_and_a_missing_secret(monkeypatch, tmp_path):
+    monkeypatch.setenv("FORMBHARAT_ENV", "production")
+    monkeypatch.delenv("FORMBHARAT_DATABASE_PATH", raising=False)
+    monkeypatch.delenv("FORMBHARAT_STORAGE_DIR", raising=False)
+    monkeypatch.delenv("FORMBHARAT_SECRET_KEY", raising=False)
+    monkeypatch.delenv("FORMBHARAT_DOCUMENT_KEY", raising=False)
+    monkeypatch.delenv("FORMBHARAT_REQUIRE_DOCUMENT_ENCRYPTION", raising=False)
+
+    with pytest.raises(ProductionConfigurationError, match="FORMBHARAT_DATABASE_PATH"):
+        require_production_configuration()
+
+    monkeypatch.setenv("FORMBHARAT_DATABASE_PATH", str(REPO / "formbharat.db"))
+    monkeypatch.setenv("FORMBHARAT_STORAGE_DIR", str(tmp_path / "files"))
+    monkeypatch.setenv("FORMBHARAT_SECRET_KEY", "production-test-secret-key-32chars")
+    monkeypatch.setenv("FORMBHARAT_DOCUMENT_KEY", "11" * 32)
+    monkeypatch.setenv("FORMBHARAT_REQUIRE_DOCUMENT_ENCRYPTION", "1")
+    with pytest.raises(ProductionConfigurationError, match="outside the repository"):
+        require_production_configuration()
+
+
+def test_production_refuses_live_razorpay_keys(monkeypatch, tmp_path):
+    _ready_production(monkeypatch, tmp_path)
+    monkeypatch.setenv("FORMBHARAT_RAZORPAY_KEY_ID", "rzp_live_example")
+    monkeypatch.setenv("FORMBHARAT_RAZORPAY_KEY_SECRET", "live-secret-is-not-used")
+
+    with pytest.raises(ProductionConfigurationError, match="Live mode is not enabled"):
+        require_production_configuration()
+
+
+def test_complete_production_configuration_is_accepted(monkeypatch, tmp_path):
+    _ready_production(monkeypatch, tmp_path)
+
+    require_production_configuration()
+    assert production_configuration_errors() == []
+
+
 def test_production_serve_uses_waitress_without_debug(monkeypatch, tmp_path):
     from app import application_tracker
     from app import document_vault
@@ -95,8 +161,7 @@ def test_production_serve_uses_waitress_without_debug(monkeypatch, tmp_path):
     from app import verified_profile
 
     database = tmp_path / "formbharat.db"
-    monkeypatch.setenv("FORMBHARAT_ENV", "production")
-    monkeypatch.setenv("HOST", "127.0.0.1")
+    _ready_production(monkeypatch, tmp_path)
     monkeypatch.setenv("PORT", "8124")
     monkeypatch.setenv("FORMBHARAT_DATABASE_PATH", str(database))
     monkeypatch.setenv("FORMBHARAT_STORAGE_DIR", str(tmp_path / "documents"))
@@ -110,23 +175,44 @@ def test_production_serve_uses_waitress_without_debug(monkeypatch, tmp_path):
     loaded = _load_main("formbharat_production_main")
     calls = {}
 
-    def fake_serve(application, host, port):
+    def fake_serve(application, host, port, **proxy):
         calls["debug"] = application.debug
         calls["propagate"] = application.config["PROPAGATE_EXCEPTIONS"]
         calls["host"] = host
         calls["port"] = port
+        calls["proxy"] = proxy
 
     import waitress
 
     monkeypatch.setattr(waitress, "serve", fake_serve)
     loaded.serve()
+    from app.accounts import set_email_sender
+    set_email_sender(None)
+    response = loaded.app.test_client().get("/health")
 
     assert calls == {
         "debug": False,
         "propagate": False,
         "host": "127.0.0.1",
         "port": 8124,
+        "proxy": {
+            "trusted_proxy": "127.0.0.1",
+            "trusted_proxy_count": 1,
+            "trusted_proxy_headers": {"x-forwarded-proto"},
+        },
     }
+    assert response.status_code == 200
+    body = response.get_json()
+    assert body["status"] == "ok"
+    assert body["document_uploads"] == "encrypted"
+    assert body["password_reset"] == "disabled"
+    assert body["checkout"] == "missing"
+    assert "gemini_api_key" not in body
+    assert response.headers["X-Content-Type-Options"] == "nosniff"
+    assert response.headers["X-Frame-Options"] == "DENY"
+    assert response.headers["Cache-Control"] == "no-store"
+    assert response.headers["Referrer-Policy"] == "same-origin"
+    assert loaded.app.config["SESSION_COOKIE_SECURE"] is True
 
 
 def test_production_process_serves_health(tmp_path):
@@ -140,6 +226,11 @@ def test_production_process_serves_health(tmp_path):
     env["PORT"] = str(port)
     env["FORMBHARAT_DATABASE_PATH"] = str(tmp_path / "formbharat.db")
     env["FORMBHARAT_STORAGE_DIR"] = str(tmp_path / "documents")
+    env["FORMBHARAT_SECRET_KEY"] = "production-test-secret-key-32chars"
+    env["FORMBHARAT_DOCUMENT_KEY"] = "11" * 32
+    env["FORMBHARAT_REQUIRE_DOCUMENT_ENCRYPTION"] = "1"
+    env["FORMBHARAT_RAZORPAY_KEY_ID"] = ""
+    env["FORMBHARAT_RAZORPAY_KEY_SECRET"] = ""
     process = subprocess.Popen(
         [sys.executable, str(REPO / "src" / "main.py")],
         cwd=REPO,

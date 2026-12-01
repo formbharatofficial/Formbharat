@@ -3,10 +3,12 @@
 Live pages on ssc.gov.in and rrbapply.gov.in are not assisted. Local
 file assist is a different feature and is not treated as portal support.
 
-A registration number is stored only after explicit consent. Declining
-does not write a row. Deletion removes that row, including its consent
-text. The board password, OTP, CAPTCHA, cookies, tokens, and Aadhaar are
-never stored.
+A registration number is stored only after explicit consent and only
+when the document encryption key can protect it. Declining does not
+write a row. A number is never stored as plaintext. An older plaintext
+row is not shown, rewritten, or migrated. Deletion removes a row the
+signed-in owner is allowed to remove. The board password, OTP, CAPTCHA,
+cookies, tokens, and Aadhaar are never stored.
 
 Checked 2026-10-28:
 - SSC home: https://ssc.gov.in/
@@ -29,6 +31,7 @@ from datetime import datetime, timezone
 from app.document_encryption import (
     TEXT_PREFIX,
     DocumentStorageError,
+    encryption_status,
     protect_text,
     reveal_text,
 )
@@ -94,6 +97,54 @@ _RRB_FIELDS = (
     "name", "father_name", "mother_name", "dob", "gender", "nationality",
     "tenth_roll_number", "email", "mobile",
 )
+
+_EXTRA_BOARDS = {}
+
+
+def register_board_definition(config):
+    """Add a future board to the same table. Built-in boards stay fixed."""
+    if not isinstance(config, dict):
+        raise BoardRegistrationError("board", "board is not supported")
+    board = str(config.get("board") or "").strip().lower()
+    record_type = str(config.get("record_type") or "").strip().lower()
+    if not re.fullmatch(r"[a-z][a-z0-9_]{1,31}", board):
+        raise BoardRegistrationError("board", "board is not supported")
+    if board in {"none"} or board in BOARDS or board in _EXTRA_BOARDS:
+        raise BoardRegistrationError("board", "board is not supported")
+    if not re.fullmatch(r"[a-z][a-z0-9_]{1,63}", record_type):
+        raise BoardRegistrationError("board", "board is not supported")
+    used = {item["record_type"] for item in BOARDS.values()}
+    used.update(item["record_type"] for item in _EXTRA_BOARDS.values())
+    if record_type in used:
+        raise BoardRegistrationError("board", "board is not supported")
+    names = ("account_name_hi", "account_name_en", "board_name_hi", "board_name_en")
+    if any(not str(config.get(name) or "").strip() for name in names):
+        raise BoardRegistrationError("board", "board is not supported")
+    _EXTRA_BOARDS[board] = {
+        "board": board,
+        "record_type": record_type,
+        "account_name_hi": str(config["account_name_hi"]).strip(),
+        "account_name_en": str(config["account_name_en"]).strip(),
+        "board_name_hi": str(config["board_name_hi"]).strip(),
+        "board_name_en": str(config["board_name_en"]).strip(),
+        "portal_url": str(config.get("portal_url") or "").strip(),
+        "portal_home": str(config.get("portal_home") or "").strip(),
+        "live_portal_assist": LIVE_PORTAL_ASSIST,
+        "sources_checked": SOURCES_CHECKED,
+        "fields": [],
+        "portal_only": [],
+        "steps_hi": [],
+        "steps_en": [],
+        "edit_warning_hi": "",
+        "edit_warning_en": "",
+    }
+    return board_config(board)
+
+
+def clear_extra_boards():
+    """Drop boards added during this process. Built-in boards remain."""
+    _EXTRA_BOARDS.clear()
+
 
 BOARDS = {
     "ssc": {
@@ -268,9 +319,10 @@ def _has_forbidden(value):
 
 
 def _owner_clause(owner_user_id):
+    """Match only this signed-in account. Ownerless rows match nobody."""
     if owner_user_id is None:
-        return "owner_user_id IS NULL", ()
-    return "(owner_user_id = ? OR owner_user_id IS NULL)", (owner_user_id,)
+        return "0 = 1", ()
+    return "owner_user_id = ?", (int(owner_user_id),)
 
 
 def _current_owner():
@@ -278,20 +330,28 @@ def _current_owner():
     return current_user_id()
 
 
+def _board_source(selected):
+    if selected in BOARDS:
+        return BOARDS[selected]
+    if selected in _EXTRA_BOARDS:
+        return _EXTRA_BOARDS[selected]
+    raise BoardRegistrationError("board", "board is not supported")
+
+
 def board_config(board):
     selected = str(board or "").strip().lower()
-    if selected not in BOARDS:
-        raise BoardRegistrationError("board", "board is not supported")
-    config = dict(BOARDS[selected])
-    config["fields"] = [dict(item) for item in BOARDS[selected]["fields"]]
-    config["portal_only"] = [dict(item) for item in BOARDS[selected]["portal_only"]]
-    config["steps_hi"] = list(BOARDS[selected]["steps_hi"])
-    config["steps_en"] = list(BOARDS[selected]["steps_en"])
+    source = _board_source(selected)
+    config = dict(source)
+    config["fields"] = [dict(item) for item in source["fields"]]
+    config["portal_only"] = [dict(item) for item in source["portal_only"]]
+    config["steps_hi"] = list(source["steps_hi"])
+    config["steps_en"] = list(source["steps_en"])
     return config
 
 
 def list_board_configs():
-    return [board_config(board) for board in ("ssc", "rrb")]
+    names = list(BOARDS) + list(_EXTRA_BOARDS)
+    return [board_config(board) for board in names]
 
 
 def requirement_for_vacancy(vacancy):
@@ -301,11 +361,12 @@ def requirement_for_vacancy(vacancy):
     raw = str(vacancy.get("registration_board") or "").strip().lower()
     if raw == "none":
         return {"state": "skip", "board": "", "record_type": ""}
-    if raw in BOARDS:
+    if raw in BOARDS or raw in _EXTRA_BOARDS:
+        source = _board_source(raw)
         return {
             "state": "required",
             "board": raw,
-            "record_type": BOARDS[raw]["record_type"],
+            "record_type": source["record_type"],
         }
     return {"state": "ask", "board": "", "record_type": ""}
 
@@ -394,12 +455,16 @@ def review_profile(profile_id, board):
 def _public_record(row):
     stored = row["registration_number"]
     encrypted = isinstance(stored, str) and stored.startswith(TEXT_PREFIX)
-    number = reveal_text(stored) if encrypted else ("" if stored is None else str(stored))
-    if encrypted and number == "" and stored:
-        readable = False
+    if not encrypted:
         number = ""
+        readable = False
+        storage = "legacy_plaintext_blocked"
     else:
-        readable = number != ""
+        number = reveal_text(stored)
+        readable = bool(number)
+        if not readable:
+            number = ""
+        storage = "encrypted"
     return {
         "id": row["id"],
         "profile_id": row["profile_id"],
@@ -407,7 +472,7 @@ def _public_record(row):
         "record_type": row["record_type"],
         "registration_number": number if readable else "",
         "number_readable": readable,
-        "number_storage": "encrypted" if encrypted else "plaintext",
+        "number_storage": storage,
         "status": row["status"],
         "confirmation": "user_confirmed_not_independently_verified",
         "account_path": row["account_path"],
@@ -416,6 +481,19 @@ def _public_record(row):
         "created_at": row["created_at"],
         "updated_at": row["updated_at"],
     }
+
+
+def _protect_registration_number(number):
+    """Encrypt a new number. Plaintext is never written."""
+    if not encryption_status().get("enabled"):
+        raise BoardRegistrationError("storage", "The record was not saved.")
+    try:
+        stored = protect_text(number)
+    except DocumentStorageError as error:
+        raise BoardRegistrationError("storage", "The record was not saved.") from error
+    if not isinstance(stored, str) or not stored.startswith(TEXT_PREFIX) or number in stored:
+        raise BoardRegistrationError("storage", "The record was not saved.")
+    return stored
 
 
 def list_records(profile_id):
@@ -468,12 +546,11 @@ def save_record(profile_id, payload):
     if path not in {"existing", "new"}:
         raise BoardRegistrationError("path", "account_path is not supported")
     number = _clean_number(payload.get("registration_number"))
-    try:
-        stored_number = protect_text(number)
-    except DocumentStorageError as error:
-        raise BoardRegistrationError("storage", "The record was not saved.") from error
+    stored_number = _protect_registration_number(number)
 
     owner = _current_owner()
+    if owner is None:
+        raise BoardRegistrationError("forbidden_slot", "Login is required.")
     now = _now()
     replace = payload.get("replace") is True
     shared = (
@@ -489,18 +566,15 @@ def save_record(profile_id, payload):
     init_board_registration_db()
     conn = _connect()
     try:
+        conn.execute("BEGIN IMMEDIATE")
         existing = conn.execute(
             """
-            SELECT id FROM board_registration_records
+            SELECT id, owner_user_id, registration_number
+            FROM board_registration_records
             WHERE profile_id = ? AND board = ?
             """,
             (profile_id, board),
         ).fetchone()
-        if existing is not None and not replace:
-            raise BoardRegistrationError(
-                "duplicate",
-                "A saved record already exists for this board.",
-            )
         if existing is None:
             cursor = conn.execute(
                 """
@@ -516,6 +590,23 @@ def save_record(profile_id, payload):
             )
             record_id = cursor.lastrowid
         else:
+            existing_owner = existing[1]
+            existing_number = existing[2] if isinstance(existing[2], str) else ""
+            if existing_owner != owner:
+                raise BoardRegistrationError(
+                    "forbidden_slot",
+                    "This saved record cannot be changed.",
+                )
+            if not existing_number.startswith(TEXT_PREFIX):
+                raise BoardRegistrationError(
+                    "legacy_plaintext",
+                    "This saved number is not encrypted and was not changed.",
+                )
+            if not replace:
+                raise BoardRegistrationError(
+                    "duplicate",
+                    "A saved record already exists for this board.",
+                )
             clause, params = _owner_clause(owner)
             cursor = conn.execute(
                 f"""
@@ -525,13 +616,14 @@ def save_record(profile_id, payload):
                     consent_version = ?, consent_text = ?, consent_at = ?,
                     updated_at = ?
                 WHERE id = ? AND profile_id = ? AND {clause}
+                  AND registration_number LIKE ?
                 """,
-                (*shared, now, existing[0], profile_id, *params),
+                (*shared, now, existing[0], profile_id, *params, TEXT_PREFIX + "%"),
             )
             if cursor.rowcount != 1:
                 raise BoardRegistrationError(
-                    "duplicate",
-                    "A saved record already exists for this board.",
+                    "legacy_plaintext",
+                    "This saved number is not encrypted and was not changed.",
                 )
             record_id = existing[0]
         conn.commit()
@@ -562,6 +654,7 @@ def delete_record(profile_id, record_id):
     clause, params = _owner_clause(_current_owner())
     conn = _connect()
     try:
+        conn.execute("BEGIN IMMEDIATE")
         cursor = conn.execute(
             f"""
             DELETE FROM board_registration_records
@@ -590,7 +683,7 @@ def register_board_routes(app, viewer_slot):
 
     def _json_error(error):
         status = 400
-        if error.code == "duplicate":
+        if error.code in {"duplicate", "legacy_plaintext"}:
             status = 409
         elif error.code == "storage":
             status = 503

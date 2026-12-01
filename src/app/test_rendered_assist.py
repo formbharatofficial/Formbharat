@@ -57,11 +57,12 @@ def test_rendered_local_page_fills_only_valid_verified_values(tmp_path):
     assert result["submitted"] is False
     assert result["fields_detected"] == 6
     filled = {item["field"]: item["value"] for item in result["filled"]}
-    assert filled == {"full_name": "Sunil Kumar", "dob": "20-06-1991"}
+    assert filled == {"full_name": "Sunil Kumar", "dob": "1991-06-20"}
     assert 'value="Sunil Kumar"' in result["filled_html"]
     assert "not-an-email" not in result["filled_html"]
     assert "123456" not in result["filled_html"]
     assert "AB12" not in result["filled_html"]
+    assert 'id="dob" name="dob" type="date" value="1991-06-20"' in result["filled_html"]
     assert result["review"]["submitted"] is False
     reasons = {
         item["field"]: item["reason"]
@@ -73,9 +74,17 @@ def test_rendered_local_page_fills_only_valid_verified_values(tmp_path):
     assert reasons["notes"] == "uncertain"
     assert result["review"]["proposed"] == [
         {"field": "full_name", "profile_key": "name", "value": "Sunil Kumar"},
-        {"field": "dob", "profile_key": "dob", "value": "20-06-1991"},
+        {"field": "dob", "profile_key": "dob", "value": "1991-06-20"},
     ]
     assert "submit_application" not in filled
+
+
+def test_text_date_fields_keep_the_explicit_requested_format():
+    from app.profile_parts import format_dob
+
+    assert format_dob("1991-06-20", {"type": "text", "placeholder": "DD-MM-YYYY"}) == "20-06-1991"
+    assert format_dob("1991-06-20", {"type": "text", "placeholder": "DD/MM/YYYY"}) == "20/06/1991"
+    assert format_dob("15-06-1995", {"label": "Date of Birth", "placeholder": "YYYY-MM-DD"}) == "1995-06-15"
 
 
 def test_missing_verified_profile_fills_nothing(tmp_path):
@@ -114,6 +123,7 @@ def test_reread_discovers_fields_on_the_new_rendered_page(tmp_path, monkeypatch)
     from app import profile as profile_module
     from app import verified_profile
     from app.rendered_assist import RenderedAssistSession
+    from app.test_payment_support import grant_paid, signed_in
 
     monkeypatch.setattr(profile_module, "DB_PATH", tmp_path / "verified.db")
     monkeypatch.setattr(verified_profile, "DB_PATH", tmp_path / "verified.db")
@@ -160,8 +170,10 @@ def test_reread_discovers_fields_on_the_new_rendered_page(tmp_path, monkeypatch)
     page = LivePage()
     session = RenderedAssistSession(page)
 
-    first = session.read(url, 1)
-    second = session.reread(url, 1)
+    with signed_in(1):
+        application_id = grant_paid(monkeypatch, tmp_path / "verified.db")
+        first = session.read(url, 1, application_id, 1)
+        second = session.reread(url, 1, application_id, 1)
 
     assert page.calls == [url, url]
     assert [item["field"] for item in first["filled"]] == ["full_name"]
@@ -270,6 +282,8 @@ def test_unverified_profile_record_fills_nothing(tmp_path, monkeypatch):
     from app import profile as profile_module
     from app import verified_profile
     from app.rendered_assist import assist_verified_profile
+    from app.test_payment_support import grant_paid, signed_in
+    from app.test_payment_support import grant_paid, signed_in
 
     monkeypatch.setattr(profile_module, "DB_PATH", tmp_path / "verified.db")
     monkeypatch.setattr(verified_profile, "DB_PATH", tmp_path / "verified.db")
@@ -281,7 +295,12 @@ def test_unverified_profile_record_fills_nothing(tmp_path, monkeypatch):
         profile_id=1,
         verified=False,
     )
-    result = assist_verified_profile(LocalOpener(PAGE), _file_url(tmp_path), 1)
+    with signed_in(1):
+        application_id = grant_paid(monkeypatch, tmp_path / "verified.db")
+        result = assist_verified_profile(
+            LocalOpener(PAGE), _file_url(tmp_path), 1,
+            application_id=application_id, vacancy_id=1,
+        )
 
     assert result["verified_profile"] is False
     assert result["filled"] == []
@@ -293,6 +312,7 @@ def test_live_reread_uses_the_current_dom_without_opening_again(tmp_path, monkey
     from app import profile as profile_module
     from app import verified_profile
     from app.rendered_assist import run_local_assist
+    from app.test_payment_support import grant_paid, signed_in
 
     monkeypatch.setattr(profile_module, "DB_PATH", tmp_path / "verified.db")
     monkeypatch.setattr(verified_profile, "DB_PATH", tmp_path / "verified.db")
@@ -332,24 +352,37 @@ def test_live_reread_uses_the_current_dom_without_opening_again(tmp_path, monkey
 
     page = LivePage()
     sessions = {}
-    first = run_local_assist(
-        {"url": url, "profile_id": 1},
-        sessions,
-        lambda: page,
-    )
-    page.html = """
-    <form>
-      <label for="mobile">Mobile</label>
-      <input id="mobile" name="mobile" type="tel">
-      <label for="otp">OTP</label>
-      <input id="otp" name="otp" type="text">
-    </form>
-    """
-    second = run_local_assist(
-        {"action": "reread", "profile_id": 1, "url": "https://example.test/next"},
-        sessions,
-        lambda: (_ for _ in ()).throw(AssertionError("reread must reuse the session")),
-    )
+    with signed_in(1):
+        application_id = grant_paid(monkeypatch, tmp_path / "verified.db")
+        first = run_local_assist(
+            {
+                "url": url,
+                "profile_id": 1,
+                "application_id": application_id,
+                "vacancy_id": 1,
+            },
+            sessions,
+            lambda: page,
+        )
+        page.html = """
+        <form>
+          <label for="mobile">Mobile</label>
+          <input id="mobile" name="mobile" type="tel">
+          <label for="otp">OTP</label>
+          <input id="otp" name="otp" type="text">
+        </form>
+        """
+        second = run_local_assist(
+            {
+                "action": "reread",
+                "profile_id": 1,
+                "application_id": application_id,
+                "vacancy_id": 1,
+                "url": "https://example.test/next",
+            },
+            sessions,
+            lambda: (_ for _ in ()).throw(AssertionError("reread must reuse the session")),
+        )
 
     assert page.opens == 1
     assert page.reads == 1
@@ -513,6 +546,7 @@ def test_edge_session_reread_sees_a_field_added_on_the_open_page(tmp_path, monke
     from app import verified_profile
     from app.browser import BrowserSession
     from app.rendered_assist import RenderedAssistSession
+    from app.test_payment_support import grant_paid, signed_in
 
     monkeypatch.setattr(profile_module, "DB_PATH", tmp_path / "verified.db")
     monkeypatch.setattr(verified_profile, "DB_PATH", tmp_path / "verified.db")
@@ -539,7 +573,9 @@ def test_edge_session_reread_sees_a_field_added_on_the_open_page(tmp_path, monke
     browser = BrowserSession()
     try:
         try:
-            first = RenderedAssistSession(browser).read(page.as_uri(), 1)
+            with signed_in(1):
+                application_id = grant_paid(monkeypatch, tmp_path / "verified.db")
+                first = RenderedAssistSession(browser).read(page.as_uri(), 1, application_id, 1)
         except Exception as error:
             pytest.skip(f"Playwright browser is unavailable: {error}")
         assert [item["field"] for item in first["filled"]] == ["full_name"]
@@ -557,7 +593,8 @@ def test_edge_session_reread_sees_a_field_added_on_the_open_page(tmp_path, monke
                 form.appendChild(input);
             }"""
         )
-        second = RenderedAssistSession(browser).reread(page.as_uri(), 1)
+        with signed_in(1):
+            second = RenderedAssistSession(browser).reread(page.as_uri(), 1, application_id, 1)
     finally:
         browser.close()
 
@@ -570,11 +607,13 @@ def test_edge_session_reread_sees_a_field_added_on_the_open_page(tmp_path, monke
     assert second["verified_profile"] is True
 
 
-def test_logged_in_fill_still_sees_the_account_on_the_browser_thread(monkeypatch):
+def test_logged_in_fill_still_sees_the_account_on_the_browser_thread(monkeypatch, tmp_path):
     from flask import Flask, session
 
+    from app import profile
     from app.ownership import current_user_id
     from app.rendered_assist import run_local_assist
+    from app.testing_access import bind_test_session
 
     seen = {}
 
@@ -582,11 +621,12 @@ def test_logged_in_fill_still_sees_the_account_on_the_browser_thread(monkeypatch
         seen["user_id"] = current_user_id()
         return {"success": True, "submitted": False}
 
+    monkeypatch.setattr(profile, "DB_PATH", tmp_path / "assist.db")
     monkeypatch.setattr("app.rendered_assist._run_local_assist", remember)
     app = Flask(__name__)
     app.secret_key = "test-secret"
     with app.test_request_context():
-        session["user_id"] = 7
+        bind_test_session(session, 7)
         result = run_local_assist(
             {"profile_id": 1, "action": "close"},
             {},
@@ -627,9 +667,7 @@ def test_contactless_popup_closes_and_the_learner_link_opens_the_name_page(tmp_p
     (tmp_path / "step-one.html").write_text(
         """
         <body>
-          <div id="menu" onclick="location.href='step-two.html'">
-            <span>Apply for Learner Licence</span>
-          </div>
+          <a id="menu" href="step-two.html">Apply for Learner Licence</a>
           <div id="shell">
             <div id="header">
               <span>Contactless Licence Services</span>
@@ -651,6 +689,7 @@ def test_contactless_popup_closes_and_the_learner_link_opens_the_name_page(tmp_p
             "district": "fatehppur",
             "vehicle": "lmv",
             "auth": "sarathi",
+            "service": "Apply for Learner Licence",
         })
         wrong = session._page.evaluate("() => sessionStorage.getItem('wrong')")
     finally:
@@ -658,6 +697,79 @@ def test_contactless_popup_closes_and_the_learner_link_opens_the_name_page(tmp_p
 
     assert wrong is None
     assert "Name of the Applicant" in html
+
+
+def test_ai_guide_fills_a_generic_multistep_form_without_portal_phrases(tmp_path):
+    pytest.importorskip("playwright.sync_api", reason="Playwright is not installed")
+    from pathlib import Path
+
+    from app.browser import Browser, BrowserSession
+
+    if not Path(Browser._EDGE_EXECUTABLE).exists():
+        pytest.skip("Microsoft Edge is not installed")
+
+    (tmp_path / "step-b.html").write_text(
+        """
+        <body>
+          <label for="city">City</label>
+          <select id="city">
+            <option value="">Select</option>
+            <option>Lucknow</option>
+            <option>Kanpur</option>
+          </select>
+          <label for="full_name">Full name</label>
+          <input id="full_name">
+          <button type="button" onclick="location.href='step-c.html'">Continue</button>
+        </body>
+        """,
+        encoding="utf-8",
+    )
+    (tmp_path / "step-c.html").write_text(
+        "<body><p>Review</p><label for='notes'>Notes</label><input id='notes'></body>",
+        encoding="utf-8",
+    )
+    (tmp_path / "step-a.html").write_text(
+        """
+        <body>
+          <p>Start application</p>
+          <button type="button" onclick="location.href='step-b.html'">Continue</button>
+        </body>
+        """,
+        encoding="utf-8",
+    )
+
+    steps = {"n": 0}
+
+    def decide(brief, profile, choice):
+        steps["n"] += 1
+        labels = [str(item.get("label") or "").casefold() for item in brief.get("controls") or []]
+        text = str(brief.get("text") or "").casefold()
+        if "start application" in text and any(label == "continue" for label in labels):
+            return {"action": "click", "target": "Continue"}
+        if any(label == "city" for label in labels):
+            return {"action": "select", "target": "City", "value": "Lucknow"}
+        if any("full name" in label for label in labels):
+            return {"action": "type", "target": "Full name", "profile_key": "name"}
+        if any(label == "continue" for label in labels):
+            return {"action": "click", "target": "Continue"}
+        return {"action": "stop", "reason": "done"}
+
+    session = BrowserSession()
+    try:
+        session.open((tmp_path / "step-a.html").as_uri())
+        html = session.apply_ai_guide(
+            {"name": "Asha Singh"},
+            {"city": "Lucknow"},
+            decide=decide,
+        )
+        city = session._page.evaluate("() => (document.querySelector('#city')||{}).value || ''")
+        # May already be on review page after Continue.
+        on_review = "Review" in html or "notes" in html.lower()
+    finally:
+        session.close()
+
+    assert steps["n"] >= 1
+    assert on_review or city == "Lucknow"
 
 
 def test_ai_guide_closes_the_popup_and_opens_the_learner_page(tmp_path):
@@ -685,7 +797,7 @@ def test_ai_guide_closes_the_popup_and_opens_the_learner_page(tmp_path):
     (tmp_path / "step-one.html").write_text(
         """
         <body>
-          <div id="menu" onclick="location.href='step-two.html'">Apply for Learner Licence</div>
+          <a id="menu" href="step-two.html">Apply for Learner Licence</a>
           <div id="shell" class="ui-dialog">
             <button type="button" class="ui-dialog-titlebar-close" onclick="document.getElementById('shell').remove()">×</button>
             <p>Contactless Licence Services</p>
