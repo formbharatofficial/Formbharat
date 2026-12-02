@@ -155,7 +155,7 @@ body.fb-gate .fb-check input{width:18px;height:18px;margin-top:3px;padding:0}
 <input id="reg-confirm" name="confirm_password" type="password" autocomplete="new-password" placeholder="पासवर्ड फिर से दर्ज करें" required>
 <button class="fb-eye" type="button" data-eye="reg-confirm" aria-label="Show password">◉</button>
 </div>
-<label class="fb-check"><input name="accept_terms" type="checkbox" value="yes" required> <span>मैं समझता हूँ कि OTP, CAPTCHA और final Submit मेरे पास रहेंगे। <span class="fb-links">Terms</span> और <span class="fb-links">Privacy</span> इसी ऐप के नियम हैं।</span></label>
+<label class="fb-check"><input name="accept_terms" type="checkbox" value="yes" required> <span>मैं समझता हूँ कि OTP, CAPTCHA और final Submit मेरे पास रहेंगे। <a class="fb-links" href="/terms">Terms</a> और <a class="fb-links" href="/privacy">Privacy</a> इसी ऐप के नियम हैं।</span></label>
 <button class="fb-go" type="submit">अकाउंट बनाएं <span aria-hidden="true">→</span></button>
 </form>
 </div>
@@ -1032,6 +1032,99 @@ def register_account_routes(app):
             return jsonify({"success": False, "error": str(error)}), 400
         end_session()
         return jsonify({"success": True, "authenticated_account": False})
+
+    @app.get("/api/account/export")
+    def account_export_api():
+        """Export account metadata for the signed-in user. No document bytes."""
+        from app.ownership import current_user_id, slots_owned_by
+
+        user_id = current_user_id()
+        if user_id is None:
+            return jsonify({"success": False, "error": "Login is required."}), 401
+        slots = list(slots_owned_by(user_id))
+        applications = []
+        try:
+            from app.application_tracker import list_applications
+
+            for profile_id in slots:
+                for item in list_applications(profile_id) or []:
+                    if not isinstance(item, dict):
+                        continue
+                    applications.append({
+                        "id": item.get("id"),
+                        "status": item.get("status"),
+                        "vacancy_id": item.get("vacancy_id"),
+                        "profile_id": item.get("profile_id"),
+                        "updated_at": item.get("updated_at"),
+                    })
+        except Exception:
+            applications = []
+        return jsonify({
+            "success": True,
+            "export": {
+                "user_id": int(user_id),
+                "email": user_email(user_id),
+                "full_name": user_full_name(user_id),
+                "owned_profile_slots": slots,
+                "applications": applications,
+                "note": (
+                    "Document file bytes are not included. Download owned files "
+                    "from Documents Manage while signed in."
+                ),
+            },
+        })
+
+    @app.post("/api/account/delete")
+    def account_delete_api():
+        """Delete the signed-in account after explicit confirmation.
+
+        Revokes sessions, clears slot ownership, removes the user row.
+        Does not wipe other users' data. Document files for owned slots are
+        left for operator purge unless vault ownership already blocks access.
+        """
+        from app.ownership import current_user_id, slots_owned_by
+
+        user_id = current_user_id()
+        if user_id is None:
+            return jsonify({"success": False, "error": "Login is required."}), 401
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict) or data.get("confirm_delete") is not True:
+            return jsonify({
+                "success": False,
+                "error": "confirm_delete must be true",
+            }), 400
+        slots = list(slots_owned_by(user_id))
+        init_accounts()
+        init_db()
+        connection = sqlite3.connect(_db_path())
+        try:
+            now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+            connection.execute(
+                """
+                UPDATE account_sessions
+                SET revoked_at = ?
+                WHERE user_id = ? AND revoked_at IS NULL
+                """,
+                (now, int(user_id)),
+            )
+            for profile_id in slots:
+                try:
+                    connection.execute(
+                        "UPDATE profile SET owner_user_id = NULL WHERE id = ? AND owner_user_id = ?",
+                        (int(profile_id), int(user_id)),
+                    )
+                except sqlite3.Error:
+                    pass
+            connection.execute("DELETE FROM users WHERE id = ?", (int(user_id),))
+            connection.commit()
+        finally:
+            connection.close()
+        end_session()
+        return jsonify({
+            "success": True,
+            "deleted_user_id": int(user_id),
+            "released_slots": slots,
+        })
 
     @app.post("/api/profile/<int:profile_id>/claim")
     def claim_slot_api(profile_id):

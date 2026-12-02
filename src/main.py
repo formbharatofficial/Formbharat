@@ -579,11 +579,11 @@ def upload_profile_media(profile_id, media_type):
         handle.write(stored_bytes)
 
     from app.document_vault import get_db, _generate_document_reference
-    from datetime import datetime
+    from datetime import datetime, timezone
 
     conn = get_db()
     try:
-        now = datetime.utcnow().isoformat()
+        now = datetime.now(timezone.utc).replace(tzinfo=None).isoformat()
 
         previous = conn.execute("""
             SELECT id, document_version
@@ -677,6 +677,12 @@ try:
     register_account_routes(app)
 except Exception as e:
     print("Account warning:", e)
+
+try:
+    from app.legal_pages import register_legal_routes
+    register_legal_routes(app)
+except Exception as e:
+    print("Legal pages warning:", e)
 
 
 
@@ -1426,7 +1432,7 @@ PAGE = """
     <div class="fb-home-grid">
         <a class="fb-home-tile mint" href="/profile"><svg class="fb-mark" viewBox="0 0 48 48" aria-hidden="true"><rect width="48" height="48" rx="14" fill="#22c55e"/><circle cx="24" cy="16" r="8" fill="#fff"/><path d="M8 42c1.4-10 7.2-15 16-15s14.6 5 16 15" fill="#fff"/></svg><span class="fb-home-copy"><strong>मेरा प्रोफ़ाइल</strong><span>My Profile</span></span></a>
         <a class="fb-home-tile rose" href="/documents"><svg class="fb-mark" viewBox="0 0 48 48" aria-hidden="true"><rect width="48" height="48" rx="14" fill="#ef4444"/><path d="M13 8h13l10 10v22a3 3 0 0 1-3 3H13a3 3 0 0 1-3-3V11a3 3 0 0 1 3-3z" fill="#fff"/><path d="M26 8v10h10" fill="#fecaca"/><path d="M16 26h16M16 32h11" stroke="#ef4444" stroke-width="2.8" stroke-linecap="round"/></svg><span class="fb-home-copy"><strong>मेरे दस्तावेज़</strong><span>My Documents</span></span></a>
-        <a class="fb-home-tile sky" href="/vacancies"><svg class="fb-mark" viewBox="0 0 48 48" aria-hidden="true"><rect width="48" height="48" rx="14" fill="#3b82f6"/><path d="M8 40V20l16-10 16 10v20H8z" fill="#fff"/><rect x="20" y="28" width="8" height="12" rx="1" fill="#93c5fd"/><rect x="14" y="22" width="6" height="5" rx="1" fill="#3b82f6"/><rect x="28" y="22" width="6" height="5" rx="1" fill="#3b82f6"/></svg><span class="fb-home-copy"><strong>सरकारी नौकरी</strong><span>Latest Jobs</span></span></a>
+        <a class="fb-home-tile sky" href="/vacancies"><svg class="fb-mark" viewBox="0 0 48 48" aria-hidden="true"><rect width="48" height="48" rx="14" fill="#3b82f6"/><path d="M8 40V20l16-10 16 10v20H8z" fill="#fff"/><rect x="20" y="28" width="8" height="12" rx="1" fill="#93c5fd"/><rect x="14" y="22" width="6" height="5" rx="1" fill="#3b82f6"/><rect x="28" y="22" width="6" height="5" rx="1" fill="#3b82f6"/></svg><span class="fb-home-copy"><strong>सरकारी नौकरी</strong><span>Saved Jobs</span></span></a>
         <a class="fb-home-tile amber" href="/vacancies?kind=Result"><svg class="fb-mark" viewBox="0 0 48 48" aria-hidden="true"><rect width="48" height="48" rx="14" fill="#16a34a"/><rect x="9" y="26" width="8" height="13" rx="2" fill="#fff"/><rect x="20" y="14" width="8" height="25" rx="2" fill="#fff"/><rect x="31" y="20" width="8" height="19" rx="2" fill="#bbf7d0"/></svg><span class="fb-home-copy"><strong>रिजल्ट</strong><span>Result</span></span></a>
         <a class="fb-home-tile mint" href="/vacancies?kind=Answer%20key"><svg class="fb-mark" viewBox="0 0 48 48" aria-hidden="true"><rect width="48" height="48" rx="14" fill="#f59e0b"/><circle cx="20" cy="20" r="10" fill="#fff"/><circle cx="20" cy="20" r="5" fill="#f59e0b"/><path d="M27 27l12 12" stroke="#fff" stroke-width="6" stroke-linecap="round"/></svg><span class="fb-home-copy"><strong>आंसर की</strong><span>Answer Key</span></span></a>
         <a class="fb-home-tile rose" href="/vacancies?kind=Admit%20card"><svg class="fb-mark" viewBox="0 0 48 48" aria-hidden="true"><rect width="48" height="48" rx="14" fill="#7c3aed"/><rect x="7" y="12" width="34" height="24" rx="4" fill="#fff"/><circle cx="18" cy="24" r="6" fill="#ddd6fe"/><path d="M27 20h10M27 26h8" stroke="#7c3aed" stroke-width="2.8" stroke-linecap="round"/></svg><span class="fb-home-copy"><strong>एडमिट कार्ड</strong><span>Admit Card</span></span></a>
@@ -1446,14 +1452,16 @@ PAGE = """
     </div>
     <section class="card fb-updates">
         <div class="fb-updates-head">
-            <h2>Latest Updates</h2>
+            <h2>Saved Updates</h2>
             <a href="/vacancies">See All</a>
         </div>
+        <p class="fb-note">Yeh FormBharat ka local/operator vacancy catalog hai — live government portal feed nahi.</p>
         <div id="home-updates"><p class="fb-note">Loading...</p></div>
     </section>
     <section class="fb-rule">
         <strong>Rules &amp; Regulations</strong>
         <p class="fb-note">Form filling yahin rukta hai jahan site password, OTP, CAPTCHA, payment ya final Submit maange.</p>
+        <p class="fb-note"><a href="/privacy">Privacy</a> · <a href="/terms">Terms</a></p>
     </section>
 
 
@@ -2177,7 +2185,7 @@ function showNotices() {
     const columns = [
         ["Result", "Results"],
         ["Admit card", "Admit Cards"],
-        ["Naukri aur form", "Latest Jobs"],
+        ["Naukri aur form", "Saved Jobs"],
         ["Answer key", "Answer Key"],
         ["Admission", "Admission"],
         ["Outsourcing", "Outsourcing Jobs"]
@@ -2269,10 +2277,11 @@ button{margin-top:12px;background:#146c43;color:#fff;border:0;font-weight:bold}
 <input id="profile_id" type="hidden" data-slot="{{ profile_slot }}">
 <button type="button" id="load">Dikhao</button>
 <p id="application-message">Aapki applications yahin dikhengi.</p>
+<p class="fb-note" id="official-sync-note">Official government status API sync available nahi hai — yeh local FormBharat records hain.</p>
 <div id="application-list"></div>
-<h2>Status notices</h2>
+<h2>Local activity</h2>
 <div id="notice-list"></div>
-<h2>Deadline alerts</h2>
+<h2>Saved deadline reminders (in-app only)</h2>
 <div id="alert-list"></div>
 </div>
 <script>
@@ -2652,6 +2661,8 @@ def access_api():
 @app.route("/health")
 def health():
 
+    import os
+
     from app.runtime_config import gemini_api_key
 
     from app.accounts import email_reset_available
@@ -2659,12 +2670,19 @@ def health():
     from app.fill_fee import checkout_mode
 
     documents = encryption_status()
+    uploads = documents.get("new_uploads")
+    status = "ok"
+    if (
+        os.environ.get("FORMBHARAT_ENV", "").strip().lower() == "production"
+        and uploads != "encrypted"
+    ):
+        status = "degraded"
     return jsonify({
-        "status": "ok",
+        "status": status,
         "service": "FormBharat",
         "version": "1.0",
         "gemini_configured": bool(gemini_api_key()),
-        "document_uploads": documents.get("new_uploads"),
+        "document_uploads": uploads,
         "password_reset": "configured" if email_reset_available() else "disabled",
         "checkout": checkout_mode(),
         "agent": "FormBharatAgent",
