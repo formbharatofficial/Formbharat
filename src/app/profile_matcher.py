@@ -406,8 +406,15 @@ def match_profile_to_fields(fields, profile, documents=None):
         ):
 
             item["profile_key"] = matched_key
-            item["profile_value"] = written_value(matched_key, profile.get(matched_key), item)
-            item["matched"] = bool(item["profile_value"])
+            written = written_value(matched_key, profile.get(matched_key), item)
+            if written:
+                item["profile_value"] = written
+                item["matched"] = True
+            else:
+                # Keep raw so apply_fill_boundaries can mark invalid (not uncertain).
+                raw = str(profile.get(matched_key) or "").strip()
+                item["profile_value"] = raw or None
+                item["matched"] = bool(raw)
             item["match_confidence"] = match_confidence
 
         elif matched_key and match_confidence != "high":

@@ -154,6 +154,37 @@ def test_agent_understand_form_rules_fallback_without_model():
     assert out["success"] is True
     assert out["data"]["source"] == "page_intelligence"
     assert out["data"]["provider_used"] is False
+    assert out["data"]["ai_attempted"] is False
+    assert out["data"]["ai_ok"] is False
+
+
+def test_agent_understand_form_failed_model_does_not_claim_provider_used():
+    class Boom(RecordingProvider):
+        def complete(self, prompt, model=None, timeout=20):
+            raise TimeoutError("slow")
+
+    agent = FormBharatAgent(provider=Boom([]), workflow=WorkflowSession())
+    out = agent.run("understand_form", observation=_obs(), profile=PROFILE)
+    assert out["success"] is True
+    assert out["data"]["source"] == "page_intelligence"
+    assert out["data"]["provider_used"] is False
+    assert out["data"]["ai_attempted"] is True
+    assert out["data"]["ai_ok"] is False
+    assert out["data"].get("ai_error")
+
+
+def test_agent_cycle_failed_understand_does_not_claim_provider_used():
+    class Boom(RecordingProvider):
+        def complete(self, prompt, model=None, timeout=20):
+            raise TimeoutError("slow")
+
+    agent = FormBharatAgent(provider=Boom([]), workflow=WorkflowSession())
+    out = agent.run("agent_cycle", observation=_obs(), profile=PROFILE)
+    assert out["success"] is True
+    data = out["data"]
+    assert data["provider_used"] is False
+    assert data.get("model_attempted") is True
+    assert data["stages"]["understand"]["ok"] is False
 
 
 def test_agent_next_step_ai_when_observation_present():

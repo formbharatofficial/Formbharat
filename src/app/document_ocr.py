@@ -45,13 +45,27 @@ def ocr_image(file_path):
         return pytesseract.image_to_string(image, lang="eng").strip()
 
 
+def _pdftoppm_cmd():
+    configured = (os.environ.get("FORMBHARAT_PDFTOPPM") or "").strip()
+    if configured and os.path.isfile(configured):
+        return configured
+    for candidate in (
+        r"C:\Program Files\poppler\Library\bin\pdftoppm.exe",
+        r"C:\Program Files\Poppler\bin\pdftoppm.exe",
+        r"C:\Program Files (x86)\poppler\Library\bin\pdftoppm.exe",
+    ):
+        if os.path.isfile(candidate):
+            return candidate
+    return "pdftoppm"
+
+
 def ocr_pdf(file_path):
     with tempfile.TemporaryDirectory() as tmp:
         prefix = os.path.join(tmp, "page")
 
         subprocess.run(
             [
-                "pdftoppm",
+                _pdftoppm_cmd(),
                 "-jpeg",
                 "-r",
                 "200",

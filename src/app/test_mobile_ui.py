@@ -138,7 +138,7 @@ def test_home_dashboard_keeps_the_analyze_form(monkeypatch, tmp_path):
     assert "OTP, CAPTCHA, and final Submit stay with you." in page
     assert "Sign in from Account." in page
     assert 'href="/test-form"' in page
-    assert "Latest Updates" in page
+    assert "Saved Updates" in page
     assert "See All" in page
     assert "function liveDate" in page
     assert ".slice(0, 3)" in page
@@ -156,7 +156,7 @@ def test_vacancy_page_is_read_only(monkeypatch, tmp_path):
 
     assert 'fetch("/api/vacancies")' in page
     assert "No vacancies saved yet." in page
-    assert "Latest Jobs" in page
+    assert "Saved Jobs" in page
     assert "Admit Cards" in page
     assert "Results" in page
     assert "Dikhao" not in page

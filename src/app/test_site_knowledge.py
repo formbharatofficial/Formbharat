@@ -53,3 +53,24 @@ def test_protected_keys_are_never_remembered():
     assert remember("safe.example", fp, "otp", readback_ok=True) is False
     assert remember("safe.example", fp, "password", readback_ok=True) is False
     assert lookup("safe.example", fp) is None
+
+
+def test_disk_persistence_round_trip(tmp_path, monkeypatch):
+    import app.site_knowledge as sk
+
+    clear_site()
+    monkeypatch.setenv("FORMBHARAT_STORAGE_DIR", str(tmp_path))
+    sk._LOADED = False
+    sk._STORE.clear()
+    fp = field_fingerprint({"id": "cand_name", "label": "Applicant Name", "type": "text"})
+    assert remember("persist.example", fp, "name", readback_ok=True, confidence="high")
+    path = tmp_path / "site_knowledge_v1.json"
+    assert path.is_file()
+    # Simulate process restart.
+    sk._STORE.clear()
+    sk._LOADED = False
+    found = lookup("persist.example", fp)
+    assert found is not None
+    assert found["profile_key"] == "name"
+    assert "value" not in found
+    clear_site()

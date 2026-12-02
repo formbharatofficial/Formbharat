@@ -321,14 +321,17 @@ def test_plan_page_defaults_to_provider_when_available():
         '"evidence":"Email","ask_reason":"","explanation":"","clarification_required":false}'
     ] * 3)
     agent = FormBharatAgent(provider=provider)
+    # Use a deliberately opaque label so rules alone cannot map it — the model proposer must run.
     obs = {
         "url": "https://edu.example.gov.in/form",
         "fields": [
-            {"id": "weird_box_9", "name": "weird_box_9", "type": "text", "kind": "input",
-             "label": "Official contact mail"},
+            {"id": "zxq_91", "name": "zxq_91", "type": "text", "kind": "input",
+             "label": "Box ZXQ-91 opaque control"},
         ],
         "evidence": {"read": True, "protected": False, "page_text": "scholarship form"},
     }
     out = agent.run("plan_page", observation=obs, profile=PROFILE)
     assert out["success"] is True
+    assert out["data"]["model_proposer_wired"] is True
     assert out["data"]["provider_used"] is True
+    assert provider.calls >= 1

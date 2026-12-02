@@ -47,6 +47,7 @@ Legacy plaintext OCR and profile text are migrated to `FBTEXT1` when a valid key
 3. Back up `FORMBHARAT_STORAGE_DIR` and the SQLite file together. Restore both from the same moment. The key stays in its separate store.
 4. Files with an `FBDOC1` header decrypt only with the key that wrote them. Files without that header stay in their original bytes and are not rewritten.
 5. If the key is lost, encrypted documents and `FBTEXT1` values cannot be recovered. A replacement key does not open the old files. There is no master key and no in-database copy of the key.
+6. The checkout file `formbharat-key-backup.txt` is **not** read by the application. An empty copy is only a placeholder and must not be treated as a key backup. Confirm the real key lives in a password manager or offline store outside git. Do not rotate or replace the live key to “fix” backup files — a new key cannot decrypt data sealed with the old key.
 
 The application does not delete an account or export a user's data as a single package. Those procedures are not implemented.
 
@@ -100,7 +101,7 @@ No privacy policy, terms of use, retention schedule, or account-closure flow is 
 
 ## Fee amount note
 
-The verified code path charges **₹20** (`FEE_RUPEES = 20`, `FEE_PAISE = 2000`) per assisted application. Some product notes mention ₹15. Do not change the amount in production without an explicit owner decision and a matching update to Razorpay amount checks, UPI links, UI copy, and tests.
+Owner decision (2026-12-02): the assisted autofill fee is **₹20** (`FEE_RUPEES = 20`, `FEE_PAISE = 2000`) per application. Code, UI, Razorpay amount checks, UPI links, and payment tests use this amount. Do not change it without an explicit owner decision and a matching update to Razorpay amount checks, UPI links, UI copy, and tests.
 
 ## Portal compatibility honesty
 
@@ -108,7 +109,7 @@ Practice HTML and offline Sarathi mapping tests are not production portal certif
 
 ## External blockers before public launch
 
-1. Owner confirms fee amount (₹20 in code vs any ₹15 product note).
+1. Fee amount is owner-confirmed at **₹20** (see Fee amount note). Retire any external product copy that still says ₹15.
 2. Razorpay: Test Mode only in this repository. Live keys (`rzp_live…`) are refused at startup. Enabling Live Mode is a separate owner decision plus dashboard configuration. No webhook/refund API is implemented.
 3. Email/password-reset sender is not configured (`accounts.set_email_sender`).
 4. Production host: `FORMBHARAT_ENV=production` paths, secret, document key, HTTPS reverse proxy, persistent disk, Windows Edge for Assisted Filling, Tesseract/Poppler.

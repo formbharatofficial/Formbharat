@@ -312,8 +312,8 @@ def written_value(key, value, field):
             if matched:
                 candidate = matched
             else:
-                canonical = _GENDERS.get(folded) or folded
-                candidate = canonical[:1].upper() + canonical[1:] if canonical else text
+                # Keep canonical lowercase so radio values like value="female" match.
+                candidate = _GENDERS.get(folded) or folded or text
     elif key == "mobile":
         candidate = mobile_digits(text)
     elif key == "address":

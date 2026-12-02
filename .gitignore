@@ -26,6 +26,10 @@ launch-batch*.txt
 phase1-4-review.txt
 FormBharat_SECURE_BACKUPS/
 
+# Live portal observe PoC evidence (URLs/labels only, not committed)
+poc/live_portal_observe/evidence/
+poc/live_sarathi_fill/evidence/
+
 # Local secrets, tunnels, and private screenshots. Never commit these.
 formbharat-key-backup.txt
 phone-link.html

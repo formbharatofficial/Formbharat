@@ -21,7 +21,7 @@ Independent streams used in this mission:
 | C Vault | encryption, consent, ownership tests | utcnow deprecation cleanup | — |
 | D Portals | practice E2E + Sarathi offline | Honesty docs | Live portals NOT TESTED |
 | E Core app | registration/profile/tracker/eligibility | Regression batches | — |
-| F Payment/OTR | ₹20 fee + Razorpay test + board OTR storage | Docs: ₹20 vs ₹15 note; live keys refused | Live Razorpay + official OTR create unsupported |
+| F Payment/OTR | ₹20 fee + Razorpay test + board OTR storage | Owner fee confirmed ₹20; live keys refused | Live Razorpay + official OTR create unsupported |
 | G Security | request_guard, ownership, safety | Batches green | Continuous review |
 | H Tests | large suite | Batched runs (hang risk if unbounded) | Full-suite unbounded still risky |
 | I Cleanup | — | Conservative: no broad deletes; poc/ KEEP | Only proven-dead later |

@@ -93,9 +93,13 @@ def run_cycle(
     provider_ok = bool(provider is not None and getattr(provider, "available", lambda: False)())
     understanding = None
     ai_plan = None
+    # provider_used means the model contributed a successful understand/plan — not merely that a key exists.
+    result["provider_used"] = False
+    result["model_attempted"] = False
 
     # UNDERSTAND
     if provider_ok:
+        result["model_attempted"] = True
         understood = agent_brain.understand(
             provider,
             observation,
@@ -105,14 +109,14 @@ def run_cycle(
             user_intent=user_intent,
             usage=usage,
         )
-        result["provider_used"] = True
         result["stages"]["understand"] = {
             "ok": understood.get("ok"),
-            "source": "ai_brain",
+            "source": "ai_brain" if understood.get("ok") else "page_intelligence",
             "error": understood.get("error") or "",
         }
         if understood.get("ok"):
             understanding = understood.get("understanding")
+            result["provider_used"] = True
         elif ai_required:
             result["handoff"] = True
             result["handoff_reason"] = understood.get("handoff_reason") or "model_unavailable"
@@ -138,6 +142,7 @@ def run_cycle(
     # PLAN: high-level AI plan first, then deterministic plan_page (field proposer).
     # Ordering keeps workflow reasoning ahead of per-field semantic calls.
     if provider_ok:
+        result["model_attempted"] = True
         planned = agent_brain.plan(
             provider,
             observation,
@@ -154,6 +159,7 @@ def run_cycle(
         }
         if planned.get("ok"):
             ai_plan = planned.get("plan")
+            result["provider_used"] = True
         elif ai_required:
             result["handoff"] = True
             result["handoff_reason"] = planned.get("handoff_reason") or "model_plan_failed"
@@ -171,7 +177,8 @@ def run_cycle(
         "fills": len((page_plan or {}).get("fills") or []),
         "questions": len((page_plan or {}).get("questions") or []),
         "stop": (page_plan or {}).get("stop") or "",
-        "provider_used": bool(proposer),
+        "model_proposer_wired": bool(proposer),
+        "provider_used": bool(result["provider_used"]),
     }
 
     # VALIDATE — merge AI actions with plan_page actions; safety already in brain

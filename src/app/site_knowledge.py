@@ -3,18 +3,28 @@
 Mappings are remembered only after a successful DOM readback on that host.
 They never propagate to another site. Ambiguous or unverified mappings are
 never stored. Values (PII) are never stored — only profile_key hints.
+
+Optional disk persistence stores the same non-PII map under the document
+storage directory so process restarts can reuse verified fingerprints.
 """
 
 from __future__ import annotations
 
+import json
+import os
 import re
+import threading
 import time
+from pathlib import Path
 from urllib.parse import urlsplit
 
 
 _STORE: dict[str, dict[str, dict]] = {}
+_LOCK = threading.RLock()
+_LOADED = False
 
 _MAX_ENTRIES_PER_SITE = 200
+_STORE_FILENAME = "site_knowledge_v1.json"
 
 
 def site_key_from_url(url: str) -> str:
@@ -56,14 +66,91 @@ def field_fingerprint(field) -> str:
     return "|".join(parts)
 
 
+def _storage_path() -> Path | None:
+    raw = (os.environ.get("FORMBHARAT_STORAGE_DIR") or "").strip()
+    if raw:
+        return Path(raw) / _STORE_FILENAME
+    # Dev fallback next to repo documents/ — still outside git when documents/ ignored.
+    try:
+        from app.document_vault import STORAGE_DIR
+
+        return Path(STORAGE_DIR) / _STORE_FILENAME
+    except Exception:
+        return None
+
+
+def _sanitize_bucket(bucket):
+    clean = {}
+    if not isinstance(bucket, dict):
+        return clean
+    for fp, item in bucket.items():
+        if not isinstance(item, dict):
+            continue
+        key = str(item.get("profile_key") or "").strip()
+        if not key or key in {"otp", "captcha", "password", "payment", "consent"}:
+            continue
+        if not item.get("verified"):
+            continue
+        conf = str(item.get("confidence") or "medium").casefold()
+        if conf not in {"high", "medium"}:
+            conf = "medium"
+        clean[str(fp)] = {
+            "profile_key": key,
+            "confidence": conf,
+            "verified": True,
+            "remembered_at": float(item.get("remembered_at") or time.time()),
+        }
+    return clean
+
+
+def _ensure_loaded():
+    global _LOADED
+    with _LOCK:
+        if _LOADED:
+            return
+        _LOADED = True
+        path = _storage_path()
+        if path is None or not path.is_file():
+            return
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError, TypeError, ValueError):
+            return
+        if not isinstance(data, dict):
+            return
+        for site, bucket in data.items():
+            site_key = str(site or "").strip().casefold()
+            if not site_key:
+                continue
+            cleaned = _sanitize_bucket(bucket)
+            if cleaned:
+                _STORE[site_key] = cleaned
+
+
+def _persist():
+    path = _storage_path()
+    if path is None:
+        return
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {site: _sanitize_bucket(bucket) for site, bucket in _STORE.items()}
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=0), encoding="utf-8")
+        tmp.replace(path)
+    except OSError:
+        return
+
+
 def lookup(site_key: str, fingerprint: str):
     """Return a verified mapping for this site only, or None."""
+    _ensure_loaded()
     site = str(site_key or "").strip().casefold()
     fp = str(fingerprint or "").strip()
     if not site or not fp:
         return None
-    bucket = _STORE.get(site) or {}
-    item = bucket.get(fp)
+    with _LOCK:
+        bucket = _STORE.get(site) or {}
+        item = bucket.get(fp)
     if not isinstance(item, dict):
         return None
     if not item.get("verified"):
@@ -95,6 +182,7 @@ def remember(
     """
     if not readback_ok:
         return False
+    _ensure_loaded()
     site = str(site_key or "").strip().casefold()
     fp = str(fingerprint or "").strip()
     key = str(profile_key or "").strip()
@@ -105,30 +193,46 @@ def remember(
     conf = str(confidence or "medium").casefold()
     if conf not in {"high", "medium"}:
         conf = "medium"
-    bucket = _STORE.setdefault(site, {})
-    if fp not in bucket and len(bucket) >= _MAX_ENTRIES_PER_SITE:
-        # Drop oldest by remembered_at.
-        oldest = sorted(bucket.items(), key=lambda kv: kv[1].get("remembered_at") or 0)
-        for drop_fp, _ in oldest[: max(1, len(oldest) // 10)]:
-            bucket.pop(drop_fp, None)
-    bucket[fp] = {
-        "profile_key": key,
-        "confidence": conf,
-        "verified": True,
-        "remembered_at": time.time(),
-    }
+    with _LOCK:
+        bucket = _STORE.setdefault(site, {})
+        if fp not in bucket and len(bucket) >= _MAX_ENTRIES_PER_SITE:
+            # Drop oldest by remembered_at.
+            oldest = sorted(bucket.items(), key=lambda kv: kv[1].get("remembered_at") or 0)
+            for drop_fp, _ in oldest[: max(1, len(oldest) // 10)]:
+                bucket.pop(drop_fp, None)
+        bucket[fp] = {
+            "profile_key": key,
+            "confidence": conf,
+            "verified": True,
+            "remembered_at": time.time(),
+        }
+        _persist()
     return True
 
 
 def clear_site(site_key: str = ""):
     """Test helper: clear one site or the whole store."""
+    global _LOADED
+    _ensure_loaded()
     site = str(site_key or "").strip().casefold()
-    if not site:
-        _STORE.clear()
-        return
-    _STORE.pop(site, None)
+    with _LOCK:
+        if not site:
+            _STORE.clear()
+            _LOADED = True
+        else:
+            _STORE.pop(site, None)
+        path = _storage_path()
+        if path is not None and path.is_file() and not site:
+            try:
+                path.unlink()
+            except OSError:
+                pass
+        elif site:
+            _persist()
 
 
 def known_sites():
     """Host keys currently holding verified mappings (no field details)."""
-    return sorted(_STORE.keys())
+    _ensure_loaded()
+    with _LOCK:
+        return sorted(_STORE.keys())

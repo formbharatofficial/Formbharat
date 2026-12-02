@@ -87,7 +87,13 @@ class FormBharatAgent:
                 "protected_actions": sorted(PROTECTED_ACTIONS),
                 "safety": "python_authoritative",
                 "universal_engine": "browser.apply_ai_guide + form_workflow.plan_page",
-                "reasoning": "ai_first" if self.provider.available() else "rules_fallback",
+                # Key present ≠ Gemini succeeded. Operators must check model_calls/errors.
+                "reasoning_configured": (
+                    "gemini_when_available" if self.provider.available() else "rules_only"
+                ),
+                "reasoning": (
+                    "gemini_when_available" if self.provider.available() else "rules_fallback"
+                ),
             },
         )
 
@@ -197,6 +203,7 @@ class FormBharatAgent:
         # Callers may pass use_model_proposer=False to force rules-only.
         if use_model_proposer is None:
             use_model_proposer = bool(self.provider.available())
+        calls_before = int(self.usage.get("model_calls") or 0)
         proposer = None
         if use_model_proposer and self.provider.available():
             from app.agent_brain import field_proposer
@@ -212,13 +219,17 @@ class FormBharatAgent:
             registration_identity=registration_identity,
         )
         stop = str((plan or {}).get("stop") or "")
+        calls_after = int(self.usage.get("model_calls") or 0)
+        model_calls_this_goal = max(0, calls_after - calls_before) if use_model_proposer else 0
         return _ok(
             "plan_page",
             {
                 "plan": plan,
                 "stop": stop,
                 "user_handoff": stop in {"protected", "user_handoff"} or "otp" in stop or "captcha" in stop,
-                "provider_used": bool(proposer),
+                "model_proposer_wired": bool(proposer),
+                # True only when the model was actually invoked during this plan.
+                "provider_used": model_calls_this_goal > 0,
             },
         )
 
@@ -383,6 +394,8 @@ class FormBharatAgent:
                 {
                     "source": "page_intelligence",
                     "provider_used": False,
+                    "ai_attempted": False,
+                    "ai_ok": False,
                     "analysis": python_analysis if isinstance(python_analysis, dict) else {"raw": python_analysis},
                 },
             )
@@ -411,7 +424,10 @@ class FormBharatAgent:
                 "understand_form",
                 {
                     "source": "page_intelligence",
-                    "provider_used": True,
+                    # Attempted Gemini but rules produced this response — not a Gemini success.
+                    "provider_used": False,
+                    "ai_attempted": True,
+                    "ai_ok": False,
                     "ai_error": understood.get("error") or "",
                     "analysis": python_analysis if isinstance(python_analysis, dict) else {"raw": python_analysis},
                 },
@@ -428,6 +444,8 @@ class FormBharatAgent:
             {
                 "source": "ai_brain",
                 "provider_used": True,
+                "ai_attempted": True,
+                "ai_ok": True,
                 "handoff": bool(understood.get("handoff")),
                 "handoff_reason": understood.get("handoff_reason") or "",
                 "analysis": merged,
