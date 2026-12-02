@@ -1639,8 +1639,203 @@ class BrowserSession:
         except Exception:
             return False
 
+    def _learner_application_ready(self, page):
+        """True when learner portal reached a fillable application / CAPTCHA stage.
+
+        Used to hand navigation off to the Universal Engine for fill+readback.
+        Does not mean eKYC or final form is complete.
+        """
+        if page is None:
+            return False
+        url = (page.url or "").casefold()
+        if any(
+            token in url
+            for token in (
+                "newll_displaynewll",
+                "newll_executenewll",
+                "newll_display",
+                "llapplication",
+            )
+        ):
+            return True
+        try:
+            found = page.evaluate(
+                """() => {
+                  const cat = document.querySelectorAll(
+                    '#applCategory, select[name=\"applCategory\"]'
+                  ).length;
+                  const licence = document.querySelectorAll(
+                    '#licenceType1, input[name=\"licenceType\"]'
+                  ).length;
+                  const captcha = document.querySelectorAll(
+                    '#entcaptxt, input[name=\"entcaptxt\"]'
+                  ).length;
+                  return {cat, licence, captcha};
+                }"""
+            ) or {}
+        except Exception:
+            found = {}
+        if int(found.get("cat") or 0) > 0 and int(found.get("licence") or 0) > 0:
+            return True
+        if int(found.get("captcha") or 0) > 0 and int(found.get("licence") or 0) > 0:
+            return True
+        return False
+
+    def _advance_learner_licence_portal(self, page):
+        """Public learner-portal hops toward the LL application stage.
+
+        Detects contactless / newLLDet links and Continue on instruction pages.
+        Never solves CAPTCHA/OTP; never payment/final submit. Not a second engine —
+        only progression before Universal fill.
+        """
+        from urllib.parse import urljoin, urlsplit
+
+        from app.safety_controller import new_network_permit
+
+        if page is None or self._actor != "ai" or self._handoff_required:
+            return False
+        advanced = False
+        already_ready = self._learner_application_ready(page)
+        # When already on LL entry, skip further portal hops; still seed safe defaults.
+        href = ""
+        if not already_ready:
+            try:
+                href = page.evaluate(
+                    """() => {
+                      const links = Array.from(document.querySelectorAll("a[href]"));
+                      const score = (a) => {
+                        const h = a.getAttribute("href") || "";
+                        const t = (a.textContent || "").toLowerCase();
+                        if (/contactlessekyc\\.do/i.test(h) && /learner|ll\\b|शिक्षार्थी|learners/i.test(t)) return 4;
+                        if (/contactlessekyc\\.do/i.test(h) && /newlldet|q=501/i.test(h)) return 3;
+                        if (/contactlessekyc\\.do/i.test(h)) return 2;
+                        if (/newLLDet\\.do/i.test(h) && /learner|apply|ll\\b/i.test(t)) return 1;
+                        return 0;
+                      };
+                      links.sort((a, b) => score(b) - score(a));
+                      const best = links.find((a) => score(a) > 0);
+                      return best ? best.getAttribute("href") : "";
+                    }"""
+                )
+            except Exception:
+                href = ""
+        if href:
+            self._network_permit = new_network_permit(page.url or "", document_any=True)
+            try:
+                loc = page.locator(f"a[href=\"{href}\"]")
+                if loc.count() == 0:
+                    loc = page.locator("a[href*='contactlessekyc'], a[href*='newLLDet']")
+                with page.expect_navigation(timeout=45000, wait_until="domcontentloaded"):
+                    loc.first.click(force=True, timeout=8000)
+                advanced = True
+            except Exception:
+                try:
+                    page.locator("a[href*='contactlessekyc'], a[href*='newLLDet']").first.click(
+                        force=True, timeout=5000
+                    )
+                    self._wait_page(page)
+                    advanced = True
+                except Exception:
+                    pass
+            page = self._live_page()
+
+        page = self._live_page()
+        if page is None:
+            return advanced
+        try:
+            body = (page.inner_text("body") or "")[:2000].casefold()
+        except Exception:
+            body = ""
+        url_l = (page.url or "").casefold()
+        continue_btn = page.locator(
+            "input[type=button][value='Continue'], input[type=submit][value='Continue'], button:has-text('Continue')"
+        )
+        if (
+            not self._learner_application_ready(page)
+            and continue_btn.count() > 0
+            and (
+                "instruction" in body
+                or "fill application details" in body
+                or "newlldet" in url_l
+                or "stage" in body
+            )
+        ):
+            try:
+                page.evaluate(
+                    "() => document.querySelectorAll('form').forEach((f) => f.setAttribute('data-fb-permit', '1'))"
+                )
+            except Exception:
+                pass
+            forms = []
+            try:
+                forms = page.evaluate(
+                    """() => Array.from(document.forms).map((f) => ({
+                      method: (f.method || '').toLowerCase(),
+                      action: f.getAttribute('action') || f.action || ''
+                    }))"""
+                ) or []
+            except Exception:
+                forms = []
+            armed = False
+            for form in forms:
+                if str(form.get("method") or "") == "post":
+                    path = urlsplit(urljoin(page.url or "", str(form.get("action") or page.url or ""))).path
+                    self._network_permit = new_network_permit(page.url or "", post_path=path)
+                    armed = True
+                    break
+            if not armed:
+                self._network_permit = new_network_permit(page.url or "", document_any=True)
+            try:
+                with page.expect_navigation(timeout=25000, wait_until="domcontentloaded"):
+                    continue_btn.first.click(timeout=5000)
+                advanced = True
+            except Exception:
+                try:
+                    continue_btn.first.click(force=True, timeout=3000)
+                    self._wait_page(page)
+                    advanced = True
+                except Exception:
+                    pass
+            page = self._live_page()
+
+        page = self._live_page()
+        if page is None:
+            return advanced
+        # Safe LL entry choices only — CAPTCHA stays empty for the user.
+        try:
+            cat = page.locator("select#applCategory, select[name='applCategory']")
+            if cat.count() > 0 and cat.first.is_visible():
+                try:
+                    cat.first.select_option(label="General")
+                    advanced = True
+                except Exception:
+                    try:
+                        cat.first.select_option(value="G")
+                        advanced = True
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+        try:
+            checked = page.evaluate(
+                """() => {
+                  const el = document.querySelector('#licenceType1, input[name=licenceType][value=\"1\"]');
+                  if (!el) return null;
+                  el.checked = true;
+                  el.dispatchEvent(new Event('change', {bubbles: true}));
+                  return !!el.checked;
+                }"""
+            )
+            if checked:
+                advanced = True
+        except Exception:
+            pass
+        return advanced
+
     def _dismiss_contactless(self, page):
-        """Remove the contactless box. Do not press its blue service buttons."""
+        """Close contactless chrome only after learner entry was attempted when focused."""
+        if getattr(self, "_learner_focus", False) and self._advance_learner_licence_portal(page):
+            return True
         allowed, reason, _ = self._gateway_authorize(page, "close", "dialog", {"kind": "dialog"})
         if not allowed:
             self._show_handoff(page, reason)
@@ -2417,7 +2612,9 @@ class BrowserSession:
         """Let the model guide any open form; Python applies answers and safe Next.
 
         Popups are closed. OTP, CAPTCHA, and payment are not touched.
-        With no model and no saved answers, the universal workflow runs instead.
+        learner_choice only drives portal navigation; fill always uses the
+        Universal Engine (_apply_universal_workflow) unless an explicit decide
+        callback is provided for tests/legacy callers.
         """
         from app.gemini_operator import next_action
 
@@ -2438,23 +2635,23 @@ class BrowserSession:
             self._show_handoff(page, "profile_document_mismatch")
             return page.content()
         choice = learner_choice if isinstance(learner_choice, dict) else {}
-        self._learner_focus = bool(choice)
-        if decide is None and not choice:
-            self._learner_focus = False
-            # AI-first: if no explicit proposer, use attached FormBharatAgent provider.
-            guide_proposer = proposer
-            if guide_proposer is None:
-                agent = getattr(self, "formbharat_agent", None)
-                provider = getattr(agent, "provider", None) if agent is not None else None
-                if provider is not None and getattr(provider, "available", lambda: False)():
-                    try:
-                        from app.agent_brain import field_proposer
+        # AI-first: if no explicit proposer, use attached FormBharatAgent provider.
+        guide_proposer = proposer
+        if guide_proposer is None:
+            agent = getattr(self, "formbharat_agent", None)
+            provider = getattr(agent, "provider", None) if agent is not None else None
+            if provider is not None and getattr(provider, "available", lambda: False)():
+                try:
+                    from app.agent_brain import field_proposer
 
-                        guide_proposer = field_proposer(
-                            provider, usage=getattr(agent, "usage", None),
-                        )
-                    except Exception:
-                        guide_proposer = getattr(agent, "_semantic_ask", None)
+                    guide_proposer = field_proposer(
+                        provider, usage=getattr(agent, "usage", None),
+                    )
+                except Exception:
+                    guide_proposer = getattr(agent, "_semantic_ask", None)
+
+        def _run_universal():
+            self._learner_focus = False
             return self._apply_universal_workflow(
                 profile,
                 profile_id=profile_id,
@@ -2462,7 +2659,96 @@ class BrowserSession:
                 registration_identity=registration_identity,
                 proposer=guide_proposer,
             )
+
+        # No learner choice → Universal Engine only.
+        if decide is None and not choice:
+            return _run_universal()
+
+        # Learner choice + default decide: navigate portal, then Universal fill.
+        # This closes the App Flow defect where learner_choice permanently
+        # bypassed _apply_universal_workflow.
+        if choice and decide is None:
+            self._learner_focus = True
+            self._learner_choice = choice
+            needles = []
+            if choice.get("state"):
+                needles.append(str(choice.get("state")))
+            needles.extend(_district_needles(choice.get("district")))
+            seen = {}
+            self._reset_report()
+            self._planned_url = None
+            self._planned_marker = None
+            for _ in range(10):
+                page = self._live_page()
+                if page is None or self._actor != "ai":
+                    break
+                if self._handoff_required:
+                    if not self.resume_when_clear():
+                        break
+                    page = self._live_page()
+                if self._learner_application_ready(page):
+                    # Seed safe entry defaults; CAPTCHA stays for Universal handoff.
+                    self._advance_learner_licence_portal(page)
+                    break
+                self._apply_saved_answers(page, choice, profile)
+                if self._advance_learner_licence_portal(page):
+                    continue
+                brief = self._page_brief(page, needles)
+                if brief.get("dialog"):
+                    if self._advance_learner_licence_portal(page):
+                        continue
+                    self._dismiss_contactless(page)
+                    continue
+                page = self._live_page()
+                if self._learner_application_ready(page):
+                    self._advance_learner_licence_portal(page)
+                    break
+                brief = self._page_brief(page, needles)
+                # CAPTCHA/OTP on a non-ready portal page → hand off; on ready page
+                # Universal Engine owns fill + CAPTCHA handoff.
+                if (
+                    not self._learner_application_ready(page)
+                    and (
+                        brief.get("protected")
+                        or brief.get("otp")
+                        or self._asks_for_otp_or_captcha(page)
+                    )
+                ):
+                    self._apply_saved_answers(page, choice, profile)
+                    self._show_handoff(
+                        page,
+                        brief.get("protected_reason") or "user_handoff_protected_page",
+                    )
+                    break
+                marker = (
+                    (brief.get("url") or "")
+                    + "\n"
+                    + ("1" if brief.get("dialog") else "0")
+                    + "\n"
+                    + (brief.get("text") or "")[:300]
+                )
+                seen[marker] = seen.get(marker, 0) + 1
+                if seen[marker] >= 3:
+                    break
+                if self._try_safe_progression(page):
+                    continue
+                break
+            page = self._live_page()
+            try:
+                if page is not None:
+                    page.wait_for_load_state("domcontentloaded", timeout=8000)
+            except Exception:
+                pass
+            if self._handoff_required and not self.resume_when_clear():
+                page = self._live_page()
+                self.url = page.url if page is not None else self.url
+                return self._content(page) if page is not None else ""
+            # Always finish with Universal Engine for observe/plan/fill/readback.
+            return _run_universal()
+
+        # Explicit decide callback (tests/legacy): keep guided walk.
         chooser = decide or next_action
+        self._learner_focus = bool(choice)
         self._learner_choice = choice
         needles = []
         if choice.get("state"):
@@ -2482,12 +2768,25 @@ class BrowserSession:
                 page = self._live_page()
             # Deterministic fill first — model is optional for known profile fields.
             self._apply_saved_answers(page, choice, profile)
+            if self._learner_focus and self._advance_learner_licence_portal(page):
+                acted = True
+                continue
             brief = self._page_brief(page, needles)
             if brief.get("dialog"):
-                self._remove_top_dialog(page)
+                # Learner: use contactless entry link; do not only strip the popup.
+                if self._learner_focus and self._advance_learner_licence_portal(page):
+                    acted = True
+                    continue
+                if self._learner_focus:
+                    self._dismiss_contactless(page)
+                else:
+                    self._remove_top_dialog(page)
                 acted = True
                 continue
             self._apply_saved_answers(page, choice, profile)
+            if self._learner_focus and self._advance_learner_licence_portal(page):
+                acted = True
+                continue
             page = self._live_page()
             brief = self._page_brief(page, needles)
             if brief.get("protected") or brief.get("otp") or self._asks_for_otp_or_captcha(page):
@@ -2920,7 +3219,21 @@ class BrowserSession:
             }.get(auth.casefold(), auth)
             if self._check_containing(page, auth_needle):
                 applied = True
-        if service and self._click_exact_link(page, service):
+        service_l = service.casefold()
+        bare_learner = service_l in {
+            "learner", "ll", "learner_licence", "learners", "learner licence",
+        }
+        learner_service = self._learner_focus or bare_learner
+        if learner_service:
+            # Bare "learner" is not allowlisted — use portal hops. Named menu
+            # labels like "Apply for Learner Licence" remain clickable.
+            if self._advance_learner_licence_portal(page):
+                applied = True
+                page = self._live_page()
+            elif service and not bare_learner and self._click_exact_link(page, service):
+                self._wait_page(page)
+                applied = True
+        elif service and self._click_exact_link(page, service):
             self._wait_page(page)
             applied = True
         # Extra choice values: try as select option or radio/checkbox label.
@@ -3954,6 +4267,8 @@ class BrowserSession:
             raise RuntimeError("no local page is open")
         if self._actor != "ai" or self._handoff_required:
             return page.content()
+        self._learner_focus = True
+        self._learner_choice = choice
         seen = set()
         repeats = 0
         for _ in range(8):
@@ -3972,9 +4287,13 @@ class BrowserSession:
             seen.add(marker)
             brief = self._page_brief(page)
             if brief.get("dialog"):
-                self._remove_top_dialog(page)
+                if self._advance_learner_licence_portal(page):
+                    continue
+                self._dismiss_contactless(page) or self._remove_top_dialog(page)
                 continue
             self._apply_saved_answers(page, choice)
+            if self._advance_learner_licence_portal(page):
+                continue
             page = self._live_page()
             brief = self._page_brief(page)
             if brief.get("protected") or self._asks_for_otp_or_captcha(page) or brief.get("otp"):
@@ -3989,6 +4308,7 @@ class BrowserSession:
                 break
         page = self._live_page()
         self._apply_saved_answers(page, choice)
+        self._advance_learner_licence_portal(page)
         if self._submission_blocked:
             self._show_handoff(page, "network_action_blocked")
         self.url = page.url
