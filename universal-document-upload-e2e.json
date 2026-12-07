@@ -1,0 +1,13 @@
+{
+  "engine": "BrowserSession.apply_ai_guide + attach_files",
+  "attached": true,
+  "readback": {
+    "count": 1,
+    "name_endswith_pdf": true,
+    "size": 47
+  },
+  "otp_empty": true,
+  "submitted": false,
+  "state_filled": true,
+  "vault_unchanged": true
+}
