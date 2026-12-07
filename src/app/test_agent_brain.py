@@ -65,6 +65,43 @@ def test_context_pack_has_keys_not_values():
     assert "name" in pack["profile"]["present_keys"]
     assert "otp" in pack["protected_actions"]
     assert pack["url_host"] == "recruit.example.gov.in"
+    assert pack["application_goal"] == "fill application"
+
+
+def test_context_pack_session_cycle_memory_no_values():
+    session = WorkflowSession()
+    session.last_agent_cycle = {
+        "execution_path": "agent_loop.run_cycle",
+        "handoff": True,
+        "handoff_reason": "user_handoff_otp_required",
+        "provider_used": True,
+        "model_attempted": True,
+        "verified": [{"target": "email_id", "profile_key": "email"}],
+        "failed": [{"target": "cand_name", "reason": "readback_mismatch"}],
+        "reobserve": True,
+        "click_failed": False,
+        "page_unchanged": False,
+        "plan": {"stop": ""},
+        "stages": {"act": {"engine": "browser_actions"}},
+    }
+    pack = build_observation_pack(_obs(), session=session, profile=PROFILE, user_intent="apply")
+    assert "email" in pack["verified_profile_keys"]
+    assert pack["last_agent_cycle"]["reobserve"] is True
+    assert pack["last_agent_cycle"]["act_engine"] == "browser_actions"
+    assert pack["outstanding_human_action"] == "otp"
+    assert "Asha Rani" not in str(pack)
+
+
+def test_validate_understanding_blocks_relative_key_on_applicant():
+    raw = {
+        "page_purpose": "application",
+        "field_semantics": [
+            {"ref": "cand_name", "profile_key": "father_name", "person": "applicant", "confidence": "high"},
+        ],
+    }
+    out = validate_understanding(raw)
+    assert out["field_semantics"][0]["profile_key"] == ""
+    assert out["field_semantics"][0]["ask_user"] is True
 
 
 def test_profile_key_availability_no_values():
@@ -83,6 +120,43 @@ def test_validate_understanding_blocks_applicant_on_father_person():
     out = validate_understanding(raw)
     assert out["field_semantics"][0]["profile_key"] == ""
     assert out["field_semantics"][0]["ask_user"] is True
+
+
+def test_auth_page_with_application_fields_stays_fillable():
+    out = validate_understanding({
+        "page_purpose": "auth",
+        "handoff": True,
+        "handoff_reason": "otp",
+        "field_semantics": [
+            {"ref": "fname", "profile_key": "name", "person": "applicant", "confidence": "high"},
+        ],
+    })
+    assert out["page_purpose"] == "application"
+    assert out["handoff"] is False
+    assert out["field_semantics"][0]["profile_key"] == "name"
+
+
+def test_otp_only_auth_page_still_hands_off():
+    out = validate_understanding({
+        "page_purpose": "auth",
+        "field_semantics": [],
+    })
+    assert out["handoff"] is True
+
+
+def test_plan_keeps_fills_when_model_also_says_handoff():
+    out = validate_plan({
+        "next_phase": "user_handoff",
+        "handoff": True,
+        "next_actions": [
+            {"action": "type", "target": "First Name", "profile_key": "name"},
+            {"action": "handoff", "target": "Enter OTP", "reason": "otp"},
+        ],
+    })
+    assert out["handoff"] is False
+    assert out["next_phase"] == "fill_application"
+    assert any(item["action"] == "type" and item["profile_key"] == "name" for item in out["next_actions"])
+    assert any(item["action"] == "handoff" for item in out["next_actions"])
 
 
 def test_validate_plan_rejects_unknown_keys_and_secret_actions():
@@ -129,10 +203,12 @@ def test_plan_calls_provider():
     assert result["plan"]["next_actions"][0]["profile_key"] == "name"
 
 
-def test_null_provider_understand_handoff():
+def test_null_provider_understand_falls_back_without_handoff():
+    """No API key → soft failure so App Flow can use Python rules, not invent."""
     result = understand(NullModelProvider(), _obs(), profile=PROFILE)
     assert result["ok"] is False
-    assert result["handoff"] is True
+    assert result["handoff"] is False
+    assert "no_model" in str(result.get("error") or result.get("handoff_reason") or "")
 
 
 def test_agent_understand_form_uses_ai_when_available():
@@ -222,6 +298,84 @@ def test_agent_cycle_invokes_understand_and_plan():
     assert data["stages"]["understand"]["source"] == "ai_brain"
     assert data["stages"]["plan_ai"]["ok"] is True
     assert provider.calls >= 2
+
+
+def _half_filled_form():
+    return {
+        "url": "https://sarathi.example/eKycOTPAuth.do",
+        "title": "Learner's Licence",
+        "fields": [
+            {
+                "id": "fname",
+                "label": "Name of the Applicant",
+                "type": "text",
+                "kind": "input",
+                "value": "SHIV",
+            },
+            {
+                "id": "presDistrict",
+                "label": "District",
+                "type": "select",
+                "kind": "select",
+                "value": "Select",
+                "options": [{"label": "Select"}, {"label": "Fatehpur"}, {"label": "Bindki"}],
+            },
+            {"id": "otp", "label": "Enter OTP", "type": "text", "kind": "input", "value": ""},
+        ],
+        "controls": [],
+        "evidence": {
+            "read": True,
+            "protected": True,
+            "page_text": "Enter Valid Captcha\nSelect District\nOTP 482913\nMobile 9015085550",
+        },
+    }
+
+
+def test_clerk_view_reads_the_red_line_and_hides_secrets():
+    pack = build_observation_pack(
+        _half_filled_form(),
+        profile={"name": "Shiv Singh", "district": "Fatehpur", "mobile": "9015085550"},
+    )
+    view = pack["clerk_view"]
+    blob = str(pack)
+    assert "Shiv Singh" not in blob
+    assert "9015085550" not in blob
+    assert "482913" not in blob
+    assert "SHIV" not in blob
+    assert "Enter Valid Captcha" in " ".join(view["lines"])
+    about = [item["about"] for item in view["complaints"]]
+    assert about[:2] == ["captcha", "district"]
+    district = next(row for row in view["fields"] if row["ref"] == "District")
+    assert district["state"] == "placeholder"
+    assert district["option_count"] == 2
+    name = next(row for row in view["fields"] if row["ref"] == "Name of the Applicant")
+    assert name["state"] == "filled"
+    otp = next(row for row in view["fields"] if row["ref"] == "Enter OTP")
+    assert otp["human_only"] is True
+
+
+def test_plan_follows_the_red_line_and_leaves_captcha_to_the_person():
+    provider = RecordingProvider([
+        '{"clerk_thought":"The form is open and the page asks for the district.",'
+        '"next_phase":"user_handoff","handoff":true,"handoff_reason":"otp",'
+        '"next_actions":[{"action":"handoff","target":"page","reason":"otp url"}]}'
+    ])
+    observation = _half_filled_form()
+    out = plan(
+        provider,
+        observation,
+        profile={"name": "Shiv Singh", "district": "Fatehpur", "mobile": "9015085550"},
+    )
+    actions = out["plan"]["next_actions"]
+    assert actions[0]["action"] == "select"
+    assert actions[0]["profile_key"] == "district"
+    assert actions[0]["target"] == "District"
+    assert any(item["action"] == "handoff" and item["reason"] == "human_owns_captcha" for item in actions)
+    assert out["plan"]["handoff"] is False
+    assert out["plan"]["next_phase"] == "fill_application"
+    assert "Shiv Singh" not in provider.prompts[0]
+    assert "9015085550" not in provider.prompts[0]
+    assert "clerk_view" in provider.prompts[0]
 
 
 def test_field_proposer_compatible_with_empty_on_error():

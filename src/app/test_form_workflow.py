@@ -164,6 +164,227 @@ def test_generic_two_page_form_reobserves_and_does_not_reuse_the_old_page():
     assert [item["url"] for item in session.pages] == ["http://local/page-1", "http://local/page-2"]
 
 
+def test_clerk_picks_the_one_option_that_names_the_saved_place():
+    session = WorkflowSession()
+    page = {
+        "url": "http://local/rto",
+        "fields": [
+            {
+                "id": "licenceOffice",
+                "label": "District",
+                "type": "select",
+                "kind": "select",
+                "options": [
+                    {"label": "Select"},
+                    {"label": "RTO Fatehpur"},
+                    {"label": "ARTO Bindki"},
+                ],
+            }
+        ],
+        "controls": [{"kind": "button", "type": "button", "label": "Next"}],
+        "evidence": _clear(),
+    }
+
+    plan = plan_page(page, {"district": "Fatehpur"}, session=session)
+
+    assert plan["questions"] == []
+    assert plan["fills"][0]["value"] == "RTO Fatehpur"
+    assert plan["fills"][0]["profile_key"] == "district"
+
+
+def test_clerk_does_not_guess_when_two_options_name_the_same_place():
+    session = WorkflowSession()
+    page = {
+        "url": "http://local/rto-two",
+        "fields": [
+            {
+                "id": "licenceOffice",
+                "label": "District",
+                "type": "select",
+                "kind": "select",
+                "options": [
+                    {"label": "RTO Fatehpur"},
+                    {"label": "ARTO Fatehpur"},
+                ],
+            }
+        ],
+        "controls": [],
+        "evidence": _clear(),
+    }
+
+    plan = plan_page(page, {"district": "Fatehpur"}, session=session)
+
+    assert plan["fills"] == []
+    assert any(item["kind"] == "choice" for item in plan["questions"])
+
+
+def test_clerk_fills_state_and_waits_when_the_district_list_is_still_select():
+    session = WorkflowSession()
+    page = {
+        "url": "http://local/place-cascade",
+        "fields": [
+            {
+                "id": "state",
+                "label": "State",
+                "type": "select",
+                "kind": "select",
+                "options": [{"label": "Uttar Pradesh"}, {"label": "Bihar"}],
+            },
+            {
+                "id": "district",
+                "label": "District",
+                "type": "select",
+                "kind": "select",
+                "options": [{"label": "Select"}],
+            },
+        ],
+        "controls": [{"kind": "button", "type": "button", "label": "Next"}],
+        "evidence": _clear(),
+    }
+
+    plan = plan_page(
+        page,
+        {"state": "Uttar Pradesh", "district": "Fatehpur"},
+        session=session,
+    )
+
+    assert [item["profile_key"] for item in plan["fills"]] == ["state"]
+    assert plan["fills"][0]["value"] == "Uttar Pradesh"
+    assert plan["questions"] == []
+    assert plan["reobserve"] is True
+    assert plan["advance"] is None
+
+
+def test_a_full_application_fills_known_choices_and_does_not_stop_for_blanks():
+    session = WorkflowSession()
+    page = {
+        "url": "http://local/full-application",
+        "fields": [
+            {"id": "applicant", "label": "Applicant Name", "type": "text", "kind": "input"},
+            {
+                "id": "gender",
+                "label": "Gender",
+                "type": "select",
+                "kind": "select",
+                "options": [{"label": "Select"}, {"label": "Male"}, {"label": "Female"}],
+            },
+            {"id": "email", "label": "Email Address", "type": "email", "kind": "input"},
+            {
+                "id": "eduQual",
+                "label": "Educational Qualification",
+                "type": "select",
+                "kind": "select",
+                "options": [
+                    {"label": "Select"},
+                    {"label": "Intermediate (12th)"},
+                    {"label": "Graduate"},
+                ],
+            },
+            {
+                "id": "licenceFromRTO",
+                "label": "RTO Office",
+                "type": "select",
+                "kind": "select",
+                "options": [
+                    {"label": "Select"},
+                    {"label": "RTO Fatehpur"},
+                    {"label": "ARTO Bindki"},
+                ],
+            },
+            {
+                "id": "bloodGroup",
+                "label": "Blood Group",
+                "type": "select",
+                "kind": "select",
+                "options": [{"label": "A+"}, {"label": "B+"}],
+            },
+        ],
+        "controls": [{"kind": "button", "type": "button", "label": "Next"}],
+        "evidence": _clear(),
+    }
+    profile = {
+        "name": "Asha Singh",
+        "gender": "Male",
+        "email": "asha@example.com",
+        "other_qualification": "12th",
+        "district": "Fatehpur",
+    }
+
+    plan = plan_page(page, profile, session=session)
+    filled = {item["profile_key"]: item["value"] for item in plan["fills"]}
+
+    assert filled["name"] == "Asha Singh"
+    assert filled["gender"] == "Male"
+    assert filled["email"] == "asha@example.com"
+    assert filled["other_qualification"] == "Intermediate (12th)"
+    assert filled["district"] == "RTO Fatehpur"
+    assert "blood" not in " ".join(filled)
+    assert plan["questions"] == []
+    assert plan["reobserve"] is True
+    for field in page["fields"]:
+        if field["id"] == "eduQual":
+            field["value"] = "Intermediate (12th)"
+        elif field["id"] == "licenceFromRTO":
+            field["value"] = "RTO Fatehpur"
+        elif field["id"] == "gender":
+            field["value"] = "Male"
+        elif field["id"] == "applicant":
+            field["value"] = "Asha Singh"
+        elif field["id"] == "email":
+            field["value"] = "asha@example.com"
+    again = plan_page(page, profile, session=WorkflowSession())
+    assert again["questions"] == []
+    assert again["advance"]["target"] == "Next"
+
+
+def test_two_rto_offices_are_left_blank():
+    session = WorkflowSession()
+    page = {
+        "url": "http://local/two-rto",
+        "fields": [
+            {"id": "applicant", "label": "Applicant Name", "type": "text"},
+            {
+                "id": "licenceFromRTO",
+                "label": "RTO Office",
+                "type": "select",
+                "kind": "select",
+                "options": [{"label": "RTO Fatehpur"}, {"label": "ARTO Fatehpur"}],
+            },
+        ],
+        "controls": [{"kind": "button", "type": "button", "label": "Next"}],
+        "evidence": _clear(),
+    }
+
+    plan = plan_page(page, {"name": "Asha Singh", "district": "Fatehpur"}, session=session)
+
+    assert [item["profile_key"] for item in plan["fills"]] == ["name"]
+    assert plan["questions"] == []
+    assert plan["advance"]["target"] == "Next"
+
+
+def test_the_same_birth_date_in_two_writings_is_not_a_new_question():
+    session = WorkflowSession()
+    page = {
+        "url": "http://local/dob",
+        "fields": [
+            {
+                "id": "dob",
+                "label": "Date of Birth",
+                "type": "text",
+                "kind": "input",
+                "value": "15-01-1990",
+            }
+        ],
+        "controls": [{"kind": "button", "type": "button", "label": "Next"}],
+        "evidence": _clear(),
+    }
+
+    plan = plan_page(page, {"dob": "1990-01-15"}, session=session)
+
+    assert plan["questions"] == []
+    assert plan["fills"] == []
+
+
 def test_dynamic_dropdown_asks_when_choices_are_missing_and_then_stops_safely():
     session = WorkflowSession()
     waiting = {

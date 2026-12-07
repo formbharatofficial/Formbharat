@@ -1,5 +1,5 @@
 from app.browser import BrowserSession
-from app.safety_controller import ActionGateway, classify_action
+from app.safety_controller import ActionGateway, assess_progression, classify_action
 
 
 def _control(label, kind="input", type="text", **extra):
@@ -12,6 +12,34 @@ def test_otp_type_is_denied_with_user_handoff():
 
 def test_captcha_type_is_denied():
     assert classify_action({"action": "type", "target": "Captcha"}, _control("Captcha"))[0] is False
+
+
+def test_postal_pin_code_can_be_typed_and_a_secret_pin_cannot():
+    allowed, _reason = classify_action(
+        {"action": "type", "target": "Pin Code", "value": "226001"},
+        _control("Pin Code", id="pincode", name="pincode"),
+    )
+    assert allowed is True
+    denied, reason = classify_action(
+        {"action": "type", "target": "Enter PIN", "value": "1234"},
+        _control("Enter PIN", id="upipin"),
+    )
+    assert denied is False
+    assert "sensitive" in reason
+
+
+def test_next_still_moves_when_the_form_asks_for_a_postal_pin():
+    evidence = {
+        "read": True,
+        "protected": False,
+        "final": False,
+        "sensitive_inputs": False,
+        "page_text": "Application form",
+    }
+    postal = {"label": "Next", "kind": "button", "type": "button", "row": "Address Pin Code 226001"}
+    secret = {"label": "Next", "kind": "button", "type": "button", "row": "Enter PIN"}
+    assert assess_progression(postal, evidence)[0] is True
+    assert assess_progression(secret, evidence)[0] is False
 
 
 def test_password_type_is_denied():

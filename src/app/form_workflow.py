@@ -7,9 +7,11 @@ from the shared field reading. Protected secrets are never requested.
 """
 
 import json
+import re
+from datetime import date
 
 from app.field_understanding import understand_field
-from app.safety_controller import assess_progression
+from app.safety_controller import assess_progression, assess_safe_link_navigation
 from app.semantic_proposal import consider_unmapped
 
 
@@ -183,6 +185,87 @@ def _options(field):
     return labels
 
 
+def _placeholder_option(label):
+    """'Select' and 'Choose…' are prompts, not choices a clerk would pick."""
+    folded = " ".join(str(label or "").split()).casefold()
+    if not folded or folded in _UNSET_VALUES:
+        return True
+    return folded.startswith(_PLACEHOLDER_PREFIXES)
+
+
+def _unique_option_label(saved, options):
+    """The one real option a clerk would pick, or empty when the list is unsure.
+
+    Exact text wins. Otherwise the saved words must appear once, as a whole
+    word, inside a single option. Two matches stay blank so nothing is guessed.
+    """
+    text = " ".join(str(saved or "").split())
+    if len(text) < 2:
+        return ""
+    real = [item for item in options or [] if item and not _placeholder_option(item)]
+    exact = [item for item in real if item.casefold() == text.casefold()]
+    if len(exact) == 1:
+        return exact[0]
+    if len(exact) > 1 or len(text) < 4:
+        return ""
+    pattern = re.compile(r"(?<!\w)" + re.escape(text) + r"(?!\w)", re.IGNORECASE)
+    hits = [item for item in real if pattern.search(item)]
+    if len(hits) == 1:
+        return hits[0]
+    return ""
+
+
+_LEAVE_BLANK_IDS = {
+    "rtoflag", "ekycrtoflag", "dldateofbirth", "lldateofbirth",
+    "entercdlnumber", "enterllnumber", "dlno", "llno", "reflicencenumber",
+    "identificationmarks1", "identificationmarks2", "idmark1", "idmark2",
+    "bloodgroup", "cov", "vehicleclass", "classofvehicle",
+}
+_QUALIFICATION_IDS = {"eduqual", "qualification"}
+_RTO_OFFICE_IDS = {"licencefromrto", "rto", "rtooffice"}
+_LEAVE_BLANK_LABELS = (
+    "identification mark", "blood group", "class of vehicle", "vehicle class",
+)
+
+
+def _portal_token(field):
+    return re.sub(r"[^a-z0-9]", "", str((field or {}).get("id") or (field or {}).get("name") or "").casefold())
+
+
+def _clerk_select(field, profile):
+    """Fill one list a clerk can prove. Leave the rest blank instead of stopping.
+
+    Qualification uses saved education text. An RTO office is chosen only when
+    the saved district names exactly one option. Marks, blood group, vehicle
+    class, and licence numbers stay empty.
+    """
+    if not isinstance(field, dict):
+        return None
+    token = _portal_token(field)
+    label = " ".join(str(field.get("label") or "").split()).casefold()
+    if token in _LEAVE_BLANK_IDS or any(phrase in label for phrase in _LEAVE_BLANK_LABELS):
+        return "leave"
+    kind = str(field.get("type") or field.get("kind") or "").lower()
+    if kind not in {"select", "radio"}:
+        return None
+    options = _options(field)
+    saved_profile = profile if isinstance(profile, dict) else {}
+    if token in _QUALIFICATION_IDS or "qualification" in label or "educational qualification" in label:
+        for key in ("other_qualification", "graduation_degree", "diploma_name"):
+            saved = str(saved_profile.get(key) or "").strip()
+            chosen = _unique_option_label(saved, options)
+            if chosen:
+                return {"profile_key": key, "value": chosen}
+        return "leave"
+    if token in _RTO_OFFICE_IDS or label in {"rto", "rto office", "licensing authority"}:
+        saved = str(saved_profile.get("district") or "").strip()
+        chosen = _unique_option_label(saved, options)
+        if chosen:
+            return {"profile_key": "district", "value": chosen}
+        return "leave"
+    return None
+
+
 def _ask(field_key, kind, en, hi, profile_key=""):
     return {
         "field_key": field_key,
@@ -238,7 +321,18 @@ def question_for(field, profile=None, documents=None, session=None, url="", read
         )
     if str(box.get("type") or "").lower() == "select" or box.get("kind") in {"select", "radio"}:
         options = _options(box)
-        if not options:
+        real = [item for item in options if not _placeholder_option(item)]
+        if not real:
+            # The list is still "Select". A clerk fills the parent field and looks again.
+            if saved:
+                return {
+                    "field_key": key,
+                    "kind": "cascade_wait",
+                    "profile_key": profile_key,
+                    "ask": False,
+                    "en": "",
+                    "hi": "",
+                }
             return _ask(
                 key,
                 "dynamic",
@@ -246,8 +340,11 @@ def question_for(field, profile=None, documents=None, session=None, url="", read
                 f'"{label}" के विकल्प अभी उपलब्ध नहीं हैं। सूची आने पर चुनें, या केवल इस आवेदन के लिए मान लिखें।',
                 profile_key,
             )
-        if not saved or saved.casefold() not in {item.casefold() for item in options}:
-            listed = ", ".join(options[:8])
+        chosen = _unique_option_label(saved, options) if saved else ""
+        if chosen:
+            return None
+        if not saved or saved.casefold() not in {item.casefold() for item in real}:
+            listed = ", ".join(real[:8])
             return _ask(
                 key,
                 "choice",
@@ -327,11 +424,36 @@ def _placeholder_choice(field, shown):
     return shown.startswith(_PLACEHOLDER_PREFIXES)
 
 
+def _calendar_day(text):
+    """One calendar day from 1990-01-15 or 15-01-1990. Other text stays blank."""
+    raw = " ".join(str(text or "").split())
+    year_first = re.fullmatch(r"(\d{4})[-/.](\d{2})[-/.](\d{2})", raw)
+    day_first = re.fullmatch(r"(\d{2})[-/.](\d{2})[-/.](\d{4})", raw)
+    if year_first:
+        year, month, day = (int(year_first.group(1)), int(year_first.group(2)), int(year_first.group(3)))
+    elif day_first:
+        day, month, year = (int(day_first.group(1)), int(day_first.group(2)), int(day_first.group(3)))
+    else:
+        return None
+    try:
+        return date(year, month, day)
+    except ValueError:
+        return None
+
+
+def _same_calendar_day(shown, planned):
+    left = _calendar_day(shown)
+    right = _calendar_day(planned)
+    return bool(left and right and left == right)
+
+
 def _conflicts(field, planned):
     """A different value already on the page is left for the user."""
     shown = " ".join(str((field or {}).get("value") or "").split())
     folded = shown.casefold()
     if folded in _UNSET_VALUES or _placeholder_choice(field, folded):
+        return False
+    if _same_calendar_day(shown, planned):
         return False
     return folded != " ".join(str(planned or "").split()).casefold()
 
@@ -389,14 +511,19 @@ def _fill_from(field, understood, profile, session, url):
         and not understood.get("ambiguous")
         and profile_key
         and isinstance(profile, dict)
-        and str(profile.get(profile_key) or "").strip()
+        and (str(profile.get(profile_key) or "").strip() or field.get("resolved_choice"))
     ):
+        value = str(field.get("resolved_choice") or profile.get(profile_key) or "").strip()
+        if str(field.get("type") or "").lower() == "select" or field.get("kind") in {"select", "radio"}:
+            chosen = _unique_option_label(value, _options(field))
+            if chosen:
+                value = chosen
         return {
             "field_key": key,
             "target": _fill_target(field),
             "profile_key": profile_key,
             "source": "profile",
-            "value": str(profile.get(profile_key) or "").strip(),
+            "value": value,
         }
     return None
 
@@ -585,6 +712,15 @@ def plan_page(observation, profile=None, documents=None, session=None, proposer=
         understood = understand_field(
             box, model_hint=ai_hint or None, profile=profile, documents=documents,
         )
+        clerk = _clerk_select(box, profile)
+        if clerk == "leave":
+            continue
+        if isinstance(clerk, dict):
+            understood = dict(understood)
+            understood["profile_key"] = clerk["profile_key"]
+            understood["decides"] = True
+            understood["ambiguous"] = False
+            box["resolved_choice"] = clerk["value"]
         if _protected(box) or (
             evidence.get("read") is True and (evidence.get("protected") or evidence.get("sensitive_inputs"))
             and _protected(box)
@@ -614,6 +750,9 @@ def plan_page(observation, profile=None, documents=None, session=None, proposer=
                     continue
         asked = question_for(box, profile, documents, store, url, reading=reading)
         fill = None
+        if asked and asked.get("kind") == "cascade_wait":
+            dynamic = True
+            continue
         if asked and asked.get("ask"):
             # Empty profile_key need_answer is wrong when understand+profile can fill.
             recovered = _fill_from(box, understood, profile, store, url)
@@ -654,6 +793,9 @@ def plan_page(observation, profile=None, documents=None, session=None, proposer=
         )
         if fact[0] and understood.get("decides") and not understood.get("ambiguous"):
             facts.setdefault(fact, []).append(box)
+        if fill and _same_calendar_day(box.get("value"), fill.get("value")):
+            completed.append(fill["field_key"])
+            continue
         if fill and _conflicts(box, fill.get("value")):
             label = str(box.get("label") or "this field")
             questions.append(_ask(
@@ -715,6 +857,9 @@ def plan_page(observation, profile=None, documents=None, session=None, proposer=
         completed = [item for item in completed if item not in blocked_keys]
     if context.get("state") == "ask" and not protected and evidence.get("read") is True:
         questions.append(_board_question())
+    # A clerk picks the state before the district so the district list can load.
+    _place_order = {"state": 0, "district": 1}
+    fills.sort(key=lambda item: _place_order.get(str(item.get("profile_key") or ""), 2))
     advance = None
     stop = ""
     reason = ""
@@ -744,7 +889,12 @@ def plan_page(observation, profile=None, documents=None, session=None, proposer=
             if allowed:
                 advance = {"action": "click", "target": str(control.get("label") or "")}
                 break
-            reason = why
+            # Ordinary Apply/Start/Register links with a safe href — any site.
+            link_ok, link_why = assess_safe_link_navigation(control, evidence)
+            if link_ok:
+                advance = {"action": "click", "target": str(control.get("label") or "")}
+                break
+            reason = link_why or why
         if advance is None and not fills:
             stop = "no_safe_progress"
             if not str(reason).startswith(("user_handoff_", "network_")):

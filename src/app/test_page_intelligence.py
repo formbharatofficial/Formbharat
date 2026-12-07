@@ -55,6 +55,19 @@ def test_application_purpose_and_sarathi_style_semantic_keys():
     assert "226410" not in dumped
 
 
+def test_application_fields_win_over_otp_in_the_url():
+    result = analyze_observation({
+        "url": "https://sarathi.example/eKycOTPAuth.do",
+        "controls": [
+            {"id": "fname", "kind": "input", "type": "text", "label": "Name of the Applicant"},
+            {"id": "dateOfBirth", "kind": "input", "type": "text", "label": "Date of Birth"},
+            {"id": "presDistrict", "kind": "select", "type": "select", "label": "District"},
+        ],
+        "evidence": _evidence(page_text="Application for Learner's Licence"),
+    })
+    assert result["page_purpose"] == "application"
+
+
 def test_login_and_auth_detection_with_protected_cues():
     login = analyze_observation({
         "url": "http://local/login",

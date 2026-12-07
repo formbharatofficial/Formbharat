@@ -409,15 +409,19 @@ def test_both_fill_routes_block_until_one_verified_start(monkeypatch, tmp_path):
     assert len(calls) == 1
     assert calls[0]["vacancy_id"] == 1
     token = client.get("/api/csrf").get_json()["token"]
-    duplicate = client.post(
+    # Same started application may reopen in a new Edge session; no second fee.
+    reopen = client.post(
         "/apply/1/fill",
         data={"csrf_token": token, "application_id": str(fee["application_id"])},
     )
-    assert duplicate.status_code == 400
-    assert len(calls) == 1
+    assert reopen.status_code == 200
+    assert len(calls) == 2
+    assert calls[1].get("continue_existing") is True
+    assert not calls[1].get("start_nonce")
     with app.test_request_context("/"):
         bind_test_session(session, 1)
         form_fee = create_fee(None, 1, "upi", form_key="pan")
+        assert get_application(fee["application_id"])["status"] == "started"
     token = client.get("/api/csrf").get_json()["token"]
     other = client.post(
         "/other-fill/pan/fill",
@@ -428,4 +432,4 @@ def test_both_fill_routes_block_until_one_verified_start(monkeypatch, tmp_path):
         },
     )
     assert other.status_code == 400
-    assert len(calls) == 1
+    assert len(calls) == 2

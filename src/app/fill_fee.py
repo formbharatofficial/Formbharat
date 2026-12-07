@@ -10,7 +10,9 @@ import base64
 import hashlib
 import hmac
 import json
+import logging
 import os
+import re
 import sqlite3
 from datetime import datetime, timezone
 from urllib import error, parse, request
@@ -24,6 +26,9 @@ FEE_RUPEES = 20
 FEE_PAISE = 2000
 CURRENCY = "INR"
 PURPOSE = "form_fill_service"
+
+_LOG = logging.getLogger(__name__)
+_SAFE_ERROR_TOKEN = re.compile(r"[^A-Za-z0-9_ .\-/:]")
 
 
 class FillFeeError(ValueError):
@@ -138,6 +143,119 @@ def checkout_mode():
     return "test"
 
 
+def local_fill_fee_bypass_enabled():
+    """True only for explicit local testing. Production never bypasses the ₹20 gate."""
+    if os.environ.get("FORMBHARAT_ENV", "").strip().lower() == "production":
+        return False
+    return os.environ.get("FORMBHARAT_BYPASS_FILL_FEE", "").strip() == "1"
+
+
+def razorpay_config_report():
+    """Format-only Razorpay config check. Never returns key or secret values."""
+    key_id = os.environ.get("FORMBHARAT_RAZORPAY_KEY_ID", "").strip()
+    secret = os.environ.get("FORMBHARAT_RAZORPAY_KEY_SECRET", "").strip()
+    mode = checkout_mode()
+    issues = []
+    if not key_id:
+        issues.append("key_id_missing")
+    elif key_id.startswith("rzp_live"):
+        issues.append("key_id_live_refused")
+    elif not key_id.startswith("rzp_test_"):
+        issues.append("key_id_prefix")
+    elif len(key_id) < 10 or len(key_id) > 40:
+        issues.append("key_id_length")
+    elif not key_id[9:].replace("_", "").isalnum():
+        issues.append("key_id_charset")
+
+    if not secret:
+        issues.append("secret_missing")
+    else:
+        # No official Razorpay max length. Reject only clear paste/format mistakes.
+        if any(ch.isspace() for ch in secret):
+            issues.append("secret_whitespace")
+        if not secret.isascii() or not all(32 < ord(ch) < 127 for ch in secret):
+            issues.append("secret_charset")
+        # Accidental paste of a Key ID or env assignment into the secret field.
+        if secret.startswith("rzp_test_") or secret.startswith("rzp_live"):
+            issues.append("secret_looks_like_key_id")
+        if (
+            secret.startswith("FORMBHARAT_RAZORPAY_")
+            or "KEY_SECRET=" in secret
+            or "KEY_ID=" in secret
+        ):
+            issues.append("secret_looks_like_env_line")
+
+    return {
+        "mode": mode,
+        "ok": mode == "test" and not issues,
+        "issues": issues,
+        "key_id_present": bool(key_id),
+        "secret_present": bool(secret),
+        "key_id_test_prefix": key_id.startswith("rzp_test_"),
+        "key_id_live_prefix": key_id.startswith("rzp_live"),
+    }
+
+
+def _assert_razorpay_test_config():
+    """Refuse obviously broken test credentials before any network call."""
+    report = razorpay_config_report()
+    if report["mode"] != "test":
+        raise FillFeeError("Razorpay test checkout is not available.")
+    if {
+        "secret_whitespace",
+        "secret_charset",
+        "secret_looks_like_key_id",
+        "secret_looks_like_env_line",
+    } & set(report["issues"]):
+        raise FillFeeError("Razorpay test secret format looks invalid.")
+    if "key_id_length" in report["issues"] or "key_id_charset" in report["issues"]:
+        raise FillFeeError("Razorpay test key format looks invalid.")
+    if "key_id_prefix" in report["issues"] or "key_id_live_refused" in report["issues"]:
+        raise FillFeeError("Razorpay test checkout is not available.")
+
+
+def _sanitize_error_text(value, limit=120):
+    text = _SAFE_ERROR_TOKEN.sub("", str(value or "")).strip()
+    return text[:limit]
+
+
+def _sanitize_razorpay_http_reason(exc):
+    """Build a short log-safe reason. Never keep bodies, keys, or signatures."""
+    status = int(getattr(exc, "code", 0) or 0)
+    code = ""
+    detail = ""
+    try:
+        raw = exc.read(4096) if hasattr(exc, "read") else b""
+    except Exception:
+        raw = b""
+    try:
+        parsed = json.loads(raw.decode("utf-8")) if raw else {}
+    except (UnicodeDecodeError, json.JSONDecodeError, TypeError, ValueError):
+        parsed = {}
+    err = parsed.get("error") if isinstance(parsed, dict) else None
+    if isinstance(err, dict):
+        code = _sanitize_error_text(err.get("code") or err.get("reason") or "", 64)
+        detail = _sanitize_error_text(
+            err.get("description") or err.get("field") or "", 120
+        )
+    reason = f"http={status}"
+    if code:
+        reason += f";code={code}"
+    if detail:
+        reason += f";detail={detail}"
+    return status, reason
+
+
+def _log_razorpay_failure(method, path, status, reason):
+    _LOG.warning(
+        "Razorpay test request failed method=%s path=%s http_status=%s reason=%s",
+        method,
+        path,
+        status or 0,
+        reason,
+    )
+
+
 def fee_settings():
     vpa = os.environ.get("FORMBHARAT_UPI_VPA", "").strip()
     key_id = os.environ.get("FORMBHARAT_RAZORPAY_KEY_ID", "").strip()
@@ -219,7 +337,10 @@ def has_paid_fee(vacancy_id, profile_id, form_key=""):
     user_id = current_user_id()
     if user_id is None or fee is None or fee.get("user_id") != user_id:
         return False
-    return fee["status"] == "paid"
+    if fee["status"] == "paid":
+        return True
+    # Local testing only: open the FormBharat service-fee gate without changing payment rows.
+    return local_fill_fee_bypass_enabled()
 
 
 def create_fee(vacancy_id, profile_id, method="", form_key=""):
@@ -324,12 +445,9 @@ def upi_link(fee):
 
 def _razorpay_test_request(method, path, payload=None):
     """Call only Razorpay's test API. Live keys and other hosts are refused."""
-    if checkout_mode() != "test":
-        raise FillFeeError("Razorpay test checkout is not available.")
+    _assert_razorpay_test_config()
     key_id = os.environ.get("FORMBHARAT_RAZORPAY_KEY_ID", "").strip()
     secret = os.environ.get("FORMBHARAT_RAZORPAY_KEY_SECRET", "").strip()
-    if key_id.startswith("rzp_live") or not key_id.startswith("rzp_test_") or not secret:
-        raise FillFeeError("Razorpay test checkout is not available.")
     if method == "POST" and path != "/v1/orders":
         raise FillFeeError("Razorpay test checkout is not available.")
     if method == "GET" and not path.startswith("/v1/payments/pay_"):
@@ -348,6 +466,12 @@ def _razorpay_test_request(method, path, payload=None):
         def redirect_request(self, req, fp, code, msg, headers, newurl):
             raise FillFeeError("Razorpay test checkout is not available.")
 
+    order_call = method == "POST" and path == "/v1/orders"
+    fail_user = (
+        "Razorpay order could not be created."
+        if order_call
+        else "Payment could not be verified."
+    )
     opener = request.build_opener(_RefuseRedirect)
     try:
         with opener.open(outgoing, timeout=20) as response:
@@ -357,23 +481,43 @@ def _razorpay_test_request(method, path, payload=None):
     except FillFeeError:
         raise
     except error.HTTPError as exc:
-        exc.close()
-        raise FillFeeError("Razorpay order could not be created.") from None
-    except (OSError, TimeoutError):
-        raise FillFeeError("Razorpay order could not be created.") from None
+        status, reason = _sanitize_razorpay_http_reason(exc)
+        try:
+            exc.close()
+        except Exception:
+            pass
+        _log_razorpay_failure(method, path, status, reason)
+        if order_call and status:
+            raise FillFeeError(
+                f"Razorpay order could not be created (HTTP {status})."
+            ) from None
+        raise FillFeeError(fail_user) from None
+    except (OSError, TimeoutError) as exc:
+        _log_razorpay_failure(
+            method,
+            path,
+            0,
+            f"network={_sanitize_error_text(type(exc).__name__, 40)}",
+        )
+        if order_call:
+            raise FillFeeError(
+                "Razorpay order could not be created (network error)."
+            ) from None
+        raise FillFeeError(fail_user) from None
     try:
         parsed = json.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError):
-        raise FillFeeError("Razorpay order could not be created.") from None
+        _log_razorpay_failure(method, path, 0, "invalid_json")
+        raise FillFeeError(fail_user) from None
     if not isinstance(parsed, dict):
-        raise FillFeeError("Razorpay order could not be created.")
+        _log_razorpay_failure(method, path, 0, "non_object_json")
+        raise FillFeeError(fail_user) from None
     return parsed
 
 
 def order_transport(payload):
     """Create one Razorpay test order. A non-test key never leaves this machine."""
-    if checkout_mode() != "test":
-        raise FillFeeError("Test order transport is not enabled.")
+    _assert_razorpay_test_config()
     try:
         amount = int(payload.get("amount"))
     except (TypeError, ValueError):
@@ -411,6 +555,8 @@ def create_test_order(fee_id, transport=None):
     """Create one ₹20 INR test order for this user's unpaid application."""
     if checkout_mode() != "test":
         raise FillFeeError("Razorpay test checkout is not available.")
+    if transport is None:
+        _assert_razorpay_test_config()
     user_id = current_user_id()
     if user_id is None:
         raise FillFeeError("Login is required.")
@@ -873,17 +1019,26 @@ def claim_agent_start(
             (record["fee_id"],),
         ).fetchone()
         fee = None if fee_row is None else _row(fee_row)
+        bypass = local_fill_fee_bypass_enabled()
         if (
             fee is None
-            or fee.get("status") != "paid"
             or fee.get("user_id") != user_id
             or fee.get("application_id") != application_id
             or int(fee.get("amount_paise") or 0) != FEE_PAISE
             or fee.get("currency") != CURRENCY
-            or not str(fee.get("provider_payment_id") or "").strip()
         ):
             connection.rollback()
             raise FillFeeError("A verified payment is required.")
+        if not bypass:
+            if fee.get("status") != "paid" or not str(
+                fee.get("provider_payment_id") or ""
+            ).strip():
+                connection.rollback()
+                raise FillFeeError("A verified payment is required.")
+        else:
+            _LOG.warning(
+                "FORMBHARAT_BYPASS_FILL_FEE active: starting fill without verified ₹20 payment"
+            )
         if record["status"] == "started":
             if continue_existing:
                 from app.application_tracker import ensure_assisted_record
@@ -898,7 +1053,8 @@ def claim_agent_start(
                 return get_application(application_id)
             connection.rollback()
             raise FillFeeError("This application already started.")
-        if record["status"] != "authorized":
+        allowed_statuses = {"authorized", "created"} if bypass else {"authorized"}
+        if record["status"] not in allowed_statuses:
             connection.rollback()
             raise FillFeeError("A verified payment is required.")
         if continue_existing:
@@ -906,17 +1062,20 @@ def claim_agent_start(
             raise FillFeeError("A verified payment is required.")
         import secrets as _secrets
         nonce = _secrets.token_urlsafe(16)
+        placeholders = ",".join("?" for _ in allowed_statuses)
         changed = connection.execute(
-            """
+            f"""
             UPDATE fill_applications
             SET status = 'started', started_at = ?, start_nonce = ?
-            WHERE id = ? AND status = 'authorized' AND user_id = ? AND profile_id = ?
+            WHERE id = ? AND status IN ({placeholders})
+              AND user_id = ? AND profile_id = ?
             """,
-            (now, nonce, application_id, user_id, profile_id),
+            (now, nonce, application_id, *sorted(allowed_statuses), user_id, profile_id),
         ).rowcount
         if changed != 1:
             connection.rollback()
             raise FillFeeError("This application already started.")
+        # Do not mark the fee paid under bypass — only record that assist started.
         connection.execute(
             """
             UPDATE fill_fees

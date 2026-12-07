@@ -219,18 +219,10 @@ def address_written(value, field):
     text = str(value or "").strip()
     parts = address_lines(text)
     slot = address_slot(field)
-    if slot == "house":
-        # Single-line address still fills house/door boxes on Indian portals.
-        return parts[0] if parts else ""
-    if slot == "street":
-        if len(parts) > 1:
-            return parts[1]
-        return parts[0] if parts else ""
-    if slot == "location":
-        if len(parts) > 2:
-            return ", ".join(parts[2:])
-        if len(parts) == 1:
-            return parts[0]
+    if slot in {"house", "street", "location"}:
+        # The profile currently stores one freeform address. Delimiters do not
+        # prove which segment is house, street, or locality; leave split boxes
+        # for the user unless structured source keys are added and verified.
         return ""
     return text
 
@@ -349,10 +341,7 @@ def suggest(field, profile):
         return _ready("dob", format_dob(saved, field))
 
     if "rto" in hint or "regional transport" in hint:
-        saved = str(profile.get("district") or "").strip()
-        if not saved:
-            return None
-        return _ready("district", saved)
+        return None
 
     if "gender" in hint or hint.strip() in {"sex"}:
         saved = str(profile.get("gender") or "").strip().lower()

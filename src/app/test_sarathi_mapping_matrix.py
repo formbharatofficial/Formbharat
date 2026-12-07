@@ -7,6 +7,7 @@ shape so PII is never asserted as plaintext in failures beyond fixtures.
 from app.field_understanding import name_piece_of, understand_field
 from app.fill_semantics import accept_fill_value
 from app.profile_parts import written_value
+from app.profile_parts import address_written
 
 PROFILE = {
     "name": "SHIV SINGH",
@@ -79,6 +80,9 @@ def test_sarathi_control_matrix_keys_and_semantics():
             report["failed"].append({"id": control_id, "why": f"piece_{piece}_expected_{expected_piece}"})
             continue
         value = written_value(key, PROFILE.get(key), box)
+        if expected_key == "address" and not value:
+            report["skipped"].append({"id": control_id, "why": "freeform_address_has_no_verified_component"})
+            continue
         if expected_key == "name" and expected_piece == "first":
             assert value == "SHIV"
             assert " " not in value
@@ -109,3 +113,11 @@ def test_sarathi_control_matrix_keys_and_semantics():
         "email",
     }
     assert {row["id"] for row in report["skipped"]} >= {"licenceFromRTO", "eduQual", "cov"}
+
+
+def test_address_components_are_not_guessed_from_one_freeform_line():
+    value = "VILLAGE-SAIDPUR, POST-DAMPUR"
+    assert address_written(value, {"id": "presHouseNo"}) == ""
+    assert address_written(value, {"id": "presStreet"}) == ""
+    assert address_written("12 Lake Road", {"id": "presHouseNo"}) == ""
+    assert address_written("12 Lake Road", {"id": "presStreet"}) == ""

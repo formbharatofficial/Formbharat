@@ -1,3 +1,5 @@
+import hashlib
+import os
 import queue
 import re
 import secrets
@@ -11,6 +13,8 @@ from app.safety_controller import (
     PROTECTED_CONTEXT_PATTERN,
     ActionGateway,
     _plain_path,
+    append_safety_pause_diagnostic,
+    build_safety_pause_record,
     handoff_reason,
     network_decision,
     new_network_permit,
@@ -19,6 +23,41 @@ from app.safety_controller import (
 
 _NAVIGATION_ACTIONS = {"click", "close"}
 _FIELD_ACTIONS = {"type", "select", "check", "attach"}
+_BROWSER_SOURCE_PATH = str(Path(__file__).resolve())
+
+
+def _file_sha256(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for chunk in iter(lambda: handle.read(65536), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+try:
+    _BROWSER_IMPORT_SHA256 = _file_sha256(_BROWSER_SOURCE_PATH)
+except OSError:
+    _BROWSER_IMPORT_SHA256 = ""
+
+
+def runtime_fingerprint():
+    """Compare the browser.py bytes imported by this process with the file on disk.
+
+    The loaded hash is taken once, when this module is imported. A later edit
+    on disk makes match false until the process imports the file again.
+    """
+    try:
+        disk = _file_sha256(_BROWSER_SOURCE_PATH)
+    except OSError:
+        disk = ""
+    loaded = _BROWSER_IMPORT_SHA256
+    return {
+        "pid": os.getpid(),
+        "loaded_source": _BROWSER_SOURCE_PATH,
+        "loaded_sha256": loaded,
+        "disk_sha256": disk,
+        "match": bool(loaded) and loaded == disk,
+    }
 
 
 class BrowserCaller:
@@ -149,10 +188,15 @@ class BrowserSession:
         self._skipped = []
         self._registration_done = set()
         self.registration_note = ""
+        self._last_safety_pause = None
 
     def field_report(self):
         """Fields left as they were: already correct, or skipped with a reason."""
         return {"satisfied": list(self._satisfied), "skipped": list(self._skipped)}
+
+    def last_safety_pause(self):
+        """Most recent redacted safety-pause diagnostic, if any."""
+        return dict(self._last_safety_pause) if isinstance(self._last_safety_pause, dict) else None
 
     def _reset_report(self):
         self._satisfied = []
@@ -228,17 +272,64 @@ class BrowserSession:
                     window.__fbSafetyStop = "Automation cannot submit this form.";
                 };
                 const token = (text, word) => new RegExp("(^|[^a-z])" + word + "([^a-z]|$)").test(text);
+                const clearStuckLoading = () => {
+                    try {
+                        document.querySelectorAll(
+                            ".blockUI, .blockOverlay, .ui-widget-overlay, .modal-backdrop"
+                        ).forEach((el) => el.remove());
+                        document.querySelectorAll("body *").forEach((el) => {
+                            const text = String(el.innerText || "").replace(/\\s+/g, " ").trim();
+                            if (text !== "Loading..." && text !== "Loading") return;
+                            const style = getComputedStyle(el);
+                            if (style.position === "fixed" || style.position === "absolute") el.remove();
+                        });
+                        if (window.jQuery && jQuery.unblockUI) jQuery.unblockUI();
+                    } catch (e) {}
+                };
+                let loadingWatch = null;
+                let lastHumanChallenge = 0;
+                const armLoadingWatch = () => {
+                    if (loadingWatch) return;
+                    let seenAt = 0;
+                    loadingWatch = setInterval(() => {
+                        if (!humanHandoff) return;
+                        // Generate OTP / Submit OTP needs its Loading overlay.
+                        // Clearing it early makes the portal open the form from the start.
+                        if (lastHumanChallenge && Date.now() - lastHumanChallenge < 20000) return;
+                        const blocked = document.querySelector(".blockUI, .blockOverlay")
+                            || Array.from(document.querySelectorAll("body *")).some((el) => {
+                                const text = String(el.innerText || "").replace(/\\s+/g, " ").trim();
+                                return text === "Loading..." || text === "Loading";
+                            });
+                        if (!blocked) { seenAt = 0; return; }
+                        if (!seenAt) seenAt = Date.now();
+                        // Portal blockUI often never clears when a request is aborted.
+                        if (Date.now() - seenAt >= 20000) {
+                            clearStuckLoading();
+                            seenAt = 0;
+                        }
+                    }, 1000);
+                };
                 // During handoff the person owns the page: allow Submit except payment/password/final.
-                // CAPTCHA/OTP forms are included; intermediate choice Submit must also work.
+                // CAPTCHA/OTP forms are always allowed for the person.
+                const markHumanOtp = () => {
+                    humanHandoff = true;
+                    lastHumanChallenge = Date.now();
+                    document.cookie = "fb_human_otp=1; path=/; max-age=180; samesite=lax";
+                };
                 const humanMaySubmit = (form) => {
-                    if (!humanHandoff || !form || !form.querySelectorAll) return false;
+                    if (!form || !form.querySelectorAll) return false;
                     const bits = [form.getAttribute("action") || "", form.id || "", form.getAttribute("name") || ""];
                     form.querySelectorAll("input, button, textarea").forEach((el) => {
                         bits.push(el.name || "", el.id || "", el.getAttribute("aria-label") || "", el.getAttribute("placeholder") || "");
-                        if (el.tagName === "BUTTON" || el.type === "submit") bits.push(el.textContent || el.value || "");
+                        if (el.tagName === "BUTTON" || el.type === "submit" || el.type === "button") {
+                            bits.push(el.textContent || el.value || "");
+                        }
                     });
                     const text = bits.join(" ").toLowerCase();
-                    if (["payment", "paynow", "pay", "final", "finalsubmit", "password", "passwd", "signup", "createaccount", "register"].some((word) => token(text, word))) return false;
+                    if (["payment", "paynow", "pay", "final", "finalsubmit", "password", "passwd", "signup", "createaccount"].some((word) => token(text, word))) return false;
+                    if (!humanHandoff) return false;
+                    if (/\\botp\\b|captcha|one[- ]?time|one-time-code/.test(text)) return true;
                     return true;
                 };
                 document.addEventListener("submit", (event) => {
@@ -252,26 +343,52 @@ class BrowserSession:
                     event.preventDefault(); event.stopImmediatePropagation(); explain();
                 }, true);
                 document.addEventListener("click", (event) => {
-                    const button = event.target && event.target.closest && event.target.closest("#formbharat-resume");
-                    if (!button || !event.isTrusted) return;
-                    event.preventDefault();
-                    event.stopPropagation();
-                    resumeRequested = true;
-                    button.textContent = "Resume selected";
+                    const resumeBtn = event.target && event.target.closest && event.target.closest("#formbharat-resume");
+                    if (resumeBtn && event.isTrusted) {
+                        event.preventDefault();
+                        event.stopPropagation();
+                        resumeRequested = true;
+                        window.__fbResumePending = true;
+                        resumeBtn.textContent = "Selected — अब FormBharat";
+                        const tip = document.getElementById("formbharat-safety-text");
+                        if (tip) {
+                            tip.textContent = (
+                                "Edge Resume मिल गया। अब FormBharat टैब खोलकर «जारी रखो (Resume)» दबाएँ — "
+                                + "सिर्फ Edge Resume से Agent आगे नहीं बढ़ता। वही Edge खुला रखें।"
+                            );
+                        }
+                        return;
+                    }
+                    const btn = event.target && event.target.closest && event.target.closest(
+                        "button, input[type=submit], input[type=button], a"
+                    );
+                    if (!btn) return;
+                    const label = String(btn.innerText || btn.value || "").toLowerCase();
+                    if (/(generate|send|resend|submit)\\s*otp|captcha/.test(label)) {
+                        markHumanOtp();
+                        const form = btn.form || (btn.closest && btn.closest("form"));
+                        if (form) form.setAttribute("data-fb-permit", "1");
+                        armLoadingWatch();
+                    }
+                    if (!humanHandoff || !event.isTrusted) return;
                 }, true);
                 const nativeSubmit = HTMLFormElement.prototype.submit;
                 const nativeRequestSubmit = HTMLFormElement.prototype.requestSubmit;
                 HTMLFormElement.prototype.submit = function() {
                     if (window.__fbSafetyActive && !humanMaySubmit(this) && !formPermitted(this)) { explain(); return; }
+                    if (humanHandoff) armLoadingWatch();
                     return nativeSubmit.call(this);
                 };
                 HTMLFormElement.prototype.requestSubmit = function() {
                     if (window.__fbSafetyActive && !humanMaySubmit(this) && !formPermitted(this)) { explain(); return; }
+                    if (humanHandoff) armLoadingWatch();
                     return nativeRequestSubmit.apply(this, arguments);
                 };
                 window.__fbBeginHandoff = (given, message) => {
                     if (given !== secret) return "denied";
                     humanHandoff = true;
+                    armLoadingWatch();
+                    clearStuckLoading();
                     let box = document.getElementById("formbharat-safety-handoff");
                     if (!box) {
                         box = document.createElement("div");
@@ -295,6 +412,9 @@ class BrowserSession:
                 window.__fbEndHandoff = (given) => {
                     if (given !== secret) return "denied";
                     humanHandoff = false;
+                    resumeRequested = false;
+                    const box = document.getElementById("formbharat-safety-handoff");
+                    if (box && box.parentNode) box.parentNode.removeChild(box);
                     return secret + ":ended";
                 };
                 window.__fbConsumeResume = () => {
@@ -311,6 +431,46 @@ class BrowserSession:
         resource_type = str(request.resource_type or "").lower()
         redirected = request.redirected_from is not None
         opening = self._opening and (redirected or not self._opening_used)
+        # Human OTP/CAPTCHA posts need a live origin; recover if it was cleared.
+        if self._handoff_required and not self._handoff_origin:
+            from app.safety_controller import _origin
+
+            try:
+                self._handoff_origin = _origin(
+                    getattr(self._page, "url", "") if self._page is not None else ""
+                ) or _origin(request.url)
+            except Exception:
+                self._handoff_origin = _origin(request.url)
+        cookie = ""
+        try:
+            cookie = str(request.headers.get("cookie") or "")
+        except Exception:
+            cookie = ""
+        if "fb_human_otp=1" in cookie:
+            from app.safety_controller import _HANDOFF_FORBIDDEN_ENDPOINT, _endpoint, _origin
+
+            page_url = ""
+            try:
+                page_url = getattr(self._page, "url", "") if self._page is not None else ""
+            except Exception:
+                page_url = ""
+            page_origin = _origin(page_url) or _origin(request.url)
+            if (
+                page_origin
+                and _origin(request.url) == page_origin
+                and not _HANDOFF_FORBIDDEN_ENDPOINT.search(_endpoint(request.url))
+                and str(request.method or "").upper() in {"GET", "HEAD", "POST"}
+                and resource_type in {"document", "fetch", "xhr"}
+            ):
+                self._actor = "human"
+                self._handoff_required = True
+                self._handoff_origin = page_origin
+                self._pause_reason = self._pause_reason or "user_handoff_otp_or_captcha"
+                try:
+                    route.continue_()
+                except Exception:
+                    pass
+                return
         allowed, reason = network_decision(
             request.method,
             resource_type,
@@ -336,6 +496,23 @@ class BrowserSession:
             self._network_blocked = True
             if resource_type == "document" and self._is_main_document(request):
                 self._submission_blocked = True
+                # abort("blockedbyclient") surfaces in Edge as ERR_BLOCKED_BY_CLIENT.
+                # Pause automation so the person can finish OTP/navigation themselves;
+                # do not silently leave AI active on a chrome-error tab.
+                if not self._handoff_required:
+                    from app.safety_controller import _origin
+
+                    self._actor = "human"
+                    self._handoff_required = True
+                    self._pause_reason = "network_action_blocked"
+                    self._network_permit = None
+                    # Origin must be set or human document navigations stay denied.
+                    try:
+                        self._handoff_origin = _origin(request.url) or _origin(
+                            getattr(self._page, "url", "") if self._page is not None else ""
+                        )
+                    except Exception:
+                        self._handoff_origin = _origin(request.url)
             try:
                 route.abort("blockedbyclient")
             except Exception:
@@ -439,7 +616,9 @@ class BrowserSession:
                 return {kind, type:(el.getAttribute("type") || (kind==="button"?"submit":kind)).toLowerCase(), label,
                     name:el.getAttribute("name")||"", id:el.id||"", placeholder:el.getAttribute("placeholder")||"",
                     aria_label:el.getAttribute("aria-label")||"", autocomplete:el.getAttribute("autocomplete")||"",
-                    href:el.getAttribute("href")||"", row:(row && row.innerText || "").slice(0,200),
+                    href:el.getAttribute("href")||"",
+                    onclick:(el.getAttribute("onclick")||"").slice(0,300),
+                    row:(row && row.innerText || "").slice(0,200),
                     form_method:el.form?(el.form.getAttribute("method")||"get").toLowerCase():"",
                     form_action:el.form?(el.form.getAttribute("action")||""):""};
             }
@@ -514,7 +693,13 @@ class BrowserSession:
     def _deny(self, page, action, target, reason, info):
         """A navigation denial stops automation; a field denial skips only that field."""
         if action in _NAVIGATION_ACTIONS:
-            self._show_handoff(page, reason)
+            self._show_handoff(
+                page,
+                reason,
+                action=action,
+                target=target,
+                info=info,
+            )
         else:
             self._skip(target, reason)
         return False, reason, info
@@ -630,7 +815,11 @@ class BrowserSession:
         """Scan every accessible frame, including text below the first screen."""
         script = """([protectedPattern, finalPattern]) => {
             const visible = (el) => { const r=el.getBoundingClientRect(),s=getComputedStyle(el); return s.display!=="none"&&s.visibility!=="hidden"&&r.width>0&&r.height>0; };
-            const text = String(document.body ? document.body.innerText : "").replace(/\\s+/g, " ").trim();
+            const pageCopy = document.body ? document.body.cloneNode(true) : null;
+            if (pageCopy) pageCopy.querySelectorAll(
+                ".blockUI, .blockOverlay, .ui-widget-overlay, .modal-backdrop, [aria-busy='true']"
+            ).forEach((el) => el.remove());
+            const text = String(pageCopy ? pageCopy.innerText : "").replace(/\\s+/g, " ").trim();
             const found = (pattern) => {
                 let expression;
                 try { expression = new RegExp(pattern, "i"); }
@@ -800,7 +989,7 @@ class BrowserSession:
             tuple(controls),
         ))
 
-    def _show_handoff(self, page, reason):
+    def _show_handoff(self, page, reason, *, action="", target="", info=None):
         """Pause automation in this same window and clear every AI permit."""
         from app.safety_controller import _origin
 
@@ -814,7 +1003,33 @@ class BrowserSession:
         self._planned_url = None
         self._planned_marker = None
         self._actor = "human"
-        message = handoff_reason(reason) + " Automation is paused in this window. Press Resume when the page no longer asks for this step."
+        # Read-only diagnostic — must not affect pause/resume or filling.
+        try:
+            page_url = ""
+            page_title = ""
+            if page is not None:
+                try:
+                    page_url = getattr(page, "url", "") or ""
+                except Exception:
+                    page_url = ""
+                try:
+                    page_title = page.title() if callable(getattr(page, "title", None)) else ""
+                except Exception:
+                    page_title = ""
+            record = build_safety_pause_record(
+                pause_reason=reason,
+                page_url=page_url,
+                page_title=page_title,
+                action=action,
+                target=target,
+                control=info,
+                decision="denied",
+            )
+            self._last_safety_pause = record
+            append_safety_pause_diagnostic(record)
+        except Exception:
+            pass
+        message = self._handoff_user_message(reason)
         try:
             page.evaluate(
                 "([secret, text]) => window.__fbBeginHandoff ? window.__fbBeginHandoff(secret, text) : ''",
@@ -822,6 +1037,323 @@ class BrowserSession:
             )
         except Exception:
             pass
+        # Live pages may predate the init-script watchdog — arm helpers now.
+        try:
+            self._arm_live_handoff_loading_watch(page)
+        except Exception:
+            pass
+        try:
+            self._wire_live_resume_click_hint(page)
+        except Exception:
+            pass
+        # Stuck portal "Loading..." overlays block OTP Submit — clear them for the person.
+        try:
+            if self._page_looks_like_otp_challenge(page):
+                self._dismiss_stuck_portal_loading(page)
+        except Exception:
+            pass
+
+    def _visible_generate_otp(self, page):
+        """True when a visible Generate/Send OTP button is on screen."""
+        if page is None:
+            return False
+        try:
+            return bool(page.evaluate(
+                """() => {
+                  const visible = (el) => {
+                    const r = el.getBoundingClientRect();
+                    const s = getComputedStyle(el);
+                    return s.display !== "none" && s.visibility !== "hidden" && r.width > 0 && r.height > 0;
+                  };
+                  const cue = /\\b(generate|send|resend)\\s*otp\\b/i;
+                  return Array.from(document.querySelectorAll(
+                    "button, input[type=button], input[type=submit], a, [role=button]"
+                  )).some((el) => {
+                    if (!visible(el)) return false;
+                    const text = [el.innerText, el.value, el.getAttribute("aria-label"), el.id, el.name]
+                      .join(" ").replace(/\\s+/g, " ").trim();
+                    return cue.test(text);
+                  });
+                }"""
+            ))
+        except Exception:
+            return False
+
+    def _page_looks_like_otp_challenge(self, page):
+        """True when the person still must finish a live OTP/CAPTCHA step.
+
+        After OTP succeeds Sarathi often keeps URL ``eKycOTPAuth.do`` while
+        showing the full LL form (fname/…). That is NOT an OTP challenge —
+        soft-resume must continue filling. Only unfilled OTP/CAPTCHA (or a
+        pure OTP page without application fields) stays human-owned.
+        """
+        if page is None:
+            return False
+        try:
+            evidence = self._page_evidence(page)
+        except Exception:
+            evidence = {}
+        unfilled = bool(
+            evidence.get("has_unfilled_otp") or evidence.get("has_unfilled_captcha")
+        )
+        # Application details on screen ⇒ OTP step already passed unless an
+        # empty challenge box is still waiting for the person.
+        if self._page_has_portal_profile_ids(page):
+            return unfilled
+        if self._visible_generate_otp(page):
+            return True
+        if unfilled:
+            return True
+        if evidence.get("has_otp_control") or evidence.get("has_captcha_control"):
+            return True
+        # Scan portal body only — ignore FormBharat yellow-bar tip text
+        # (it mentions OTP and would false-positive forever).
+        try:
+            blob = str(
+                page.evaluate(
+                    """() => {
+                      const box = document.getElementById('formbharat-safety-handoff');
+                      const clone = document.body ? document.body.cloneNode(true) : null;
+                      if (!clone) return '';
+                      if (box) {
+                        const drop = clone.querySelector('#formbharat-safety-handoff');
+                        if (drop && drop.parentNode) drop.parentNode.removeChild(drop);
+                      }
+                      return String(clone.innerText || '').replace(/\\s+/g, ' ').trim();
+                    }"""
+                )
+                or ""
+            ).casefold()
+        except Exception:
+            blob = ""
+        return bool(
+            blob
+            and (
+                "enter otp" in blob
+                or "submit otp" in blob
+                or "otp has been sent" in blob
+                or "resend otp" in blob
+            )
+        )
+
+    def _dismiss_stuck_portal_loading(self, page):
+        """Remove hung blockUI/Loading overlays so the person can click Submit OTP."""
+        if page is None:
+            return False
+        try:
+            return bool(
+                page.evaluate(
+                    """() => {
+                      let removed = false;
+                      document.querySelectorAll(
+                        '.blockUI, .blockOverlay, .ui-widget-overlay, .modal-backdrop'
+                      ).forEach((el) => { el.remove(); removed = true; });
+                      document.querySelectorAll('body *').forEach((el) => {
+                        const text = String(el.innerText || '').replace(/\\s+/g, ' ').trim();
+                        if (text !== 'Loading...' && text !== 'Loading') return;
+                        const style = getComputedStyle(el);
+                        if (style.position === 'fixed' || style.position === 'absolute') {
+                          el.remove();
+                          removed = true;
+                        }
+                      });
+                      try { if (window.jQuery && jQuery.unblockUI) jQuery.unblockUI(); } catch (e) {}
+                      return removed;
+                    }"""
+                )
+            )
+        except Exception:
+            return False
+
+    def _arm_live_handoff_loading_watch(self, page):
+        """Inject a Loading watchdog into an already-open handoff tab."""
+        if page is None:
+            return False
+        try:
+            return bool(
+                page.evaluate(
+                    """() => {
+                      if (window.__fbLoadingWatchArmed) {
+                        try {
+                          document.querySelectorAll(
+                            '.blockUI, .blockOverlay, .ui-widget-overlay, .modal-backdrop'
+                          ).forEach((el) => el.remove());
+                          if (window.jQuery && jQuery.unblockUI) jQuery.unblockUI();
+                        } catch (e) {}
+                        return true;
+                      }
+                      window.__fbLoadingWatchArmed = true;
+                      const clear = () => {
+                        try {
+                          document.querySelectorAll(
+                            '.blockUI, .blockOverlay, .ui-widget-overlay, .modal-backdrop'
+                          ).forEach((el) => el.remove());
+                          document.querySelectorAll('body *').forEach((el) => {
+                            const text = String(el.innerText || '').replace(/\\s+/g, ' ').trim();
+                            if (text !== 'Loading...' && text !== 'Loading') return;
+                            const style = getComputedStyle(el);
+                            if (style.position === 'fixed' || style.position === 'absolute') el.remove();
+                          });
+                          if (window.jQuery && jQuery.unblockUI) jQuery.unblockUI();
+                        } catch (e) {}
+                      };
+                      clear();
+                      let seenAt = 0;
+                      setInterval(() => {
+                        const blocked = document.querySelector('.blockUI, .blockOverlay')
+                          || Array.from(document.querySelectorAll('body *')).some((el) => {
+                            const text = String(el.innerText || '').replace(/\\s+/g, ' ').trim();
+                            return text === 'Loading...' || text === 'Loading';
+                          });
+                        if (!blocked) { seenAt = 0; return; }
+                        if (!seenAt) seenAt = Date.now();
+                        if (Date.now() - seenAt >= 8000) { clear(); seenAt = 0; }
+                      }, 1000);
+                      return true;
+                    }"""
+                )
+            )
+        except Exception:
+            return False
+
+    def _wire_live_resume_click_hint(self, page):
+        """Ensure Edge Resume tells the person to press FormBharat जारी रखो."""
+        if page is None:
+            return False
+        try:
+            return bool(
+                page.evaluate(
+                    """() => {
+                      const btn = document.getElementById('formbharat-resume');
+                      if (!btn || btn.dataset.fbHintWired === '1') return !!btn;
+                      btn.dataset.fbHintWired = '1';
+                      btn.addEventListener('click', (event) => {
+                        if (!event.isTrusted) return;
+                        window.__fbResumePending = true;
+                        const tip = document.getElementById('formbharat-safety-text');
+                        if (tip) {
+                          tip.textContent = (
+                            'Edge Resume मिल गया। अब FormBharat टैब खोलकर «जारी रखो (Resume)» दबाएँ — '
+                            + 'सिर्फ Edge Resume से Agent आगे नहीं बढ़ता। वही Edge खुला रखें।'
+                          );
+                        }
+                        btn.textContent = 'Selected — अब FormBharat';
+                      }, true);
+                      return true;
+                    }"""
+                )
+            )
+        except Exception:
+            return False
+
+    def _handoff_user_message(self, reason):
+        """Yellow-bar text: honest next step — never pretend OTP/CAPTCHA if absent."""
+        code = str(reason or "").strip()
+        base = handoff_reason(code)
+        page = self._live_page()
+        page_blob = ""
+        otp_page = False
+        app_form = False
+        auth_choice_page = False
+        try:
+            if page is not None:
+                app_form = self._page_has_portal_profile_ids(page)
+                otp_page = self._page_looks_like_otp_challenge(page)
+                brief = self._page_brief(page)
+                page_blob = " ".join(
+                    [
+                        str(brief.get("text") or ""),
+                        str(brief.get("url") or ""),
+                    ]
+                ).casefold()
+        except Exception:
+            page_blob = ""
+        # LL form already open (often still on eKycOTPAuth.do) — not an OTP tip.
+        if app_form and not otp_page:
+            tip = (
+                " फॉर्म खुल चुका है।"
+                " Edge पर Resume के बाद FormBharat टैब में «जारी रखो» दबाएँ"
+                " (सिर्फ Edge Resume से Agent नहीं चलता)।"
+                " Agent District/DOB भरेगा; RTO/Qualification/गाड़ी आप चुनें।"
+            )
+            return (
+                base
+                + tip
+                + " FormBharat पर बार-बार लौटने की ज़रूरत नहीं जब तक यही Edge खुला है।"
+            )
+        auth_choice_page = bool(
+            (not otp_page)
+            and (not app_form)
+            and page_blob
+            and (
+                "sarathi mobile authentication" in page_blob
+                or "aadhaar authentication" in page_blob
+                or "authentication with non e-kyc" in page_blob
+            )
+            and "submit" in page_blob
+        )
+        otpish = otp_page or (
+            (not app_form)
+            and (
+                code in {"user_handoff_otp_or_captcha"}
+                or ("otp" in code.casefold() or "captcha" in code.casefold())
+            )
+        )
+        # Captcha + Generate OTP is the step before an OTP box exists.
+        # Telling the person to press Submit OTP here makes them restart the form.
+        generate_otp_step = (
+            "generate otp" in page_blob
+            and "enter otp" not in page_blob
+            and "otp has been sent" not in page_blob
+        )
+        # Protected page without a live OTP/CAPTCHA box is usually a choice step.
+        choiceish = code in {
+            "user_handoff_click_not_allowlisted",
+            "user_handoff_no_safe_progress",
+            "user_handoff_ambiguous_progression",
+            "user_handoff_submit_capable_control",
+            "user_handoff_possible_final_step",
+            "user_handoff_protected_page",
+            "form_submit_blocked",
+            "stale_page_action",
+            "network_action_blocked",
+            "network_navigation_blocked",
+        } or auth_choice_page
+        if generate_otp_step:
+            tip = (
+                " कैप्चा भरें और नीचे Generate OTP एक बार दबाएँ।"
+                " ऊपर वाला Submit इस कदम पर न दबाएँ।"
+                " OTP आने के बाद OTP भरकर Submit OTP दबाएँ।"
+                " जारी रखो तभी जब यह पन्ना हट जाए। Agent OTP नहीं भरेगा।"
+            )
+        elif otpish and not auth_choice_page:
+            tip = (
+                " OTP और CAPTCHA खुद भरें, फिर Submit OTP दबाएँ।"
+                " Loading अटक जाए तो थोड़ा रुकें या Cancel→दोबारा OTP।"
+                " OTP पन्ना हटे के बाद ही Resume दबाएँ — Agent OTP नहीं भरेगा।"
+            )
+        elif auth_choice_page:
+            tip = (
+                " Authentication पन्ने पर Sarathi Mobile / Aadhaar चुनकर"
+                " नीला Submit एक बार दबाएँ। OTP बाद में आएगा — अभी सिर्फ Submit।"
+            )
+        elif choiceish:
+            tip = (
+                " RTO Office, Qualification, Sub-district/Village या गाड़ी की श्रेणी"
+                " आप चुनें — Agent अनुमान से नहीं भरेगा।"
+                " District/नाम जैसे सुरक्षित खाने Resume पर Agent फिर से भरेगा।"
+                " Final Submit/Payment न दबाएँ।"
+            )
+        else:
+            tip = (
+                " सुरक्षित खाने भरने के लिए Resume दबाएँ।"
+                " OTP/CAPTCHA तभी भरें जब पन्ने पर सच में दिखे।"
+            )
+        return (
+            base
+            + tip
+            + " FormBharat पर बार-बार लौटने की ज़रूरत नहीं जब तक यही Edge खुला है।"
+        )
 
     def _finish_clear_resume(self, page):
         """End yellow-bar handoff after the page was already verified clear."""
@@ -845,63 +1377,215 @@ class BrowserSession:
         self._handoff_origin = ""
         return True
 
+    def page_looks_blocked(self, page=None):
+        """True when the open tab is a chrome-error / ERR_BLOCKED_BY_CLIENT page."""
+        target = page if page is not None else self._live_page()
+        if target is None:
+            return True
+        try:
+            url = str(target.url or "")
+        except Exception:
+            return True
+        lowered = url.casefold()
+        if lowered.startswith("chrome-error://") or lowered.startswith("chrome://"):
+            return True
+        if "err_blocked_by_client" in lowered or "blockedbyclient" in lowered:
+            return True
+        try:
+            body = str(
+                target.evaluate(
+                    "() => (document.body && document.body.innerText) ? document.body.innerText.slice(0, 500) : ''"
+                )
+                or ""
+            )
+        except Exception:
+            body = ""
+        folded = body.casefold()
+        return "err_blocked_by_client" in folded or "blocked by client" in folded
+
     def resume_when_clear(self):
         """If handoff is on and the page is clear, end handoff so safe fill can continue.
 
         Does not fill OTP, CAPTCHA, or password. Payment and final-submit guards
         stay in force via `_page_is_clear`. Returns True when fill is allowed.
+        Soft-clears mid-form pauses when no OTP/CAPTCHA controls remain.
+        Filled OTP boxes still keep handoff — otherwise Submit OTP XHR is aborted
+        and the portal Loading spinner hangs forever.
         """
         page = self._live_page()
         if page is None:
             return False
+        if self.page_looks_blocked(page):
+            return False
         if not self._handoff_required:
             return self._actor == "ai"
+        # LL application fields on screen (even on eKycOTPAuth.do URL) → continue fill.
+        if self._page_has_portal_profile_ids(page):
+            evidence = self._page_evidence(page)
+            # Empty OTP/CAPTCHA still belongs to the person. Filled boxes beside
+            # the open form mean Submit already happened — do not stop again.
+            if evidence.get("has_unfilled_captcha") or evidence.get("has_unfilled_otp"):
+                try:
+                    self._dismiss_stuck_portal_loading(page)
+                except Exception:
+                    pass
+                return False
+            if evidence.get("read") is not True:
+                self._show_handoff(page, "user_handoff_ambiguous_progression")
+                return False
+            return self._finish_clear_resume(page)
+        # Pure OTP page: never steal while challenge UI is still present.
+        if self._page_looks_like_otp_challenge(page):
+            try:
+                self._dismiss_stuck_portal_loading(page)
+            except Exception:
+                pass
+            return False
         evidence = self._page_evidence(page)
         from app.safety_controller import _page_is_clear
 
         clear, _reason = _page_is_clear(evidence)
-        if not clear:
+        if clear:
+            return self._finish_clear_resume(page)
+        if evidence.get("has_unfilled_captcha") or evidence.get("has_unfilled_otp"):
             return False
-        return self._finish_clear_resume(page)
+        if evidence.get("has_captcha_control") or evidence.get("has_otp_control"):
+            return False
+        if (
+            evidence.get("has_text_entry")
+            or evidence.get("has_choice_controls")
+            or self._page_has_portal_profile_ids(page)
+        ):
+            return self._finish_clear_resume(page)
+        return False
 
-    def resume(self):
-        """Continue only after the user presses Resume and the page is safe again."""
-        page = self._page
+    def resume(self, *, app_confirmed=False):
+        """Continue after the page is safe again.
+
+        Edge yellow-bar Resume still counts. When ``app_confirmed`` is True
+        (FormBharat App Flow POST), a clear page may resume without that click
+        so the user is not stuck in a no-op loop. OTP/CAPTCHA pages stay blocked
+        via ``_page_is_clear``.
+        """
+        page = self._live_page()
         if page is None:
             return {"resumed": False, "reason": "no_page", "message": "No page is open."}
-        if self._actor != "human":
+        if self.page_looks_blocked(page):
+            return {
+                "resumed": False,
+                "reason": "browser_page_error",
+                "message": (
+                    "Edge shows ERR_BLOCKED_BY_CLIENT or an error tab (often FormBharat's "
+                    "network guard aborting an unauthorized navigation). Go back to the "
+                    "government form in the same Edge window, finish OTP/CAPTCHA, then "
+                    "press Continue once in FormBharat. No new application will start."
+                ),
+            }
+        if self._actor != "human" and not self._handoff_required:
             return {
                 "resumed": False,
                 "reason": "not_paused",
                 "message": "Automation is not paused.",
             }
+        edge_ok = False
         try:
             token = page.evaluate(
                 "() => window.__fbConsumeResume ? window.__fbConsumeResume() : ''"
             )
+            edge_ok = token == f"{self._handoff_secret}:1"
         except Exception:
-            token = ""
-        if token != f"{self._handoff_secret}:1":
+            edge_ok = False
+        if not edge_ok and not app_confirmed:
             self._show_handoff(page, self._pause_reason or "user_handoff_ambiguous_control")
             return {
                 "resumed": False,
                 "reason": "resume_not_confirmed",
-                "message": "Press Resume in the open window before continuing.",
+                "message": "Press Resume in the Edge window, or finish OTP/CAPTCHA so the page is clear, then continue from FormBharat.",
             }
         evidence = self._page_evidence(page)
         from app.safety_controller import _page_is_clear
 
+        app_form = self._page_has_portal_profile_ids(page)
+        unfilled_challenge = bool(
+            evidence.get("has_unfilled_captcha") or evidence.get("has_unfilled_otp")
+        )
         clear, reason = _page_is_clear(evidence)
         if not clear:
-            self._show_handoff(page, reason)
-            return {"resumed": False, "reason": reason, "message": handoff_reason(reason)}
+            # Application form after OTP: resume fill unless an empty challenge remains.
+            if app_form and not unfilled_challenge:
+                pass  # fall through to _finish_clear_resume
+            else:
+                # Stay paused on a pure OTP page (or unfilled challenge on the form).
+                challenge = bool(
+                    unfilled_challenge
+                    or (
+                        not app_form
+                        and (
+                            evidence.get("has_captcha_control")
+                            or evidence.get("has_otp_control")
+                            or self._page_looks_like_otp_challenge(page)
+                        )
+                    )
+                )
+                if challenge:
+                    try:
+                        self._dismiss_stuck_portal_loading(page)
+                    except Exception:
+                        pass
+                    self._show_handoff(page, reason if reason else "user_handoff_otp_or_captcha")
+                    return {
+                        "resumed": False,
+                        "reason": reason or "user_handoff_otp_or_captcha",
+                        "message": self._handoff_user_message(
+                            reason or "user_handoff_otp_or_captcha"
+                        ),
+                    }
+                # Mid-form soft resume (common on Sarathi LL details) — no OTP UI.
+                if not (
+                    evidence.get("has_text_entry")
+                    or evidence.get("has_choice_controls")
+                    or app_form
+                ):
+                    self._show_handoff(page, reason)
+                    return {
+                        "resumed": False,
+                        "reason": reason,
+                        "message": self._handoff_user_message(reason),
+                    }
+        # Pure OTP page with filled boxes still human-owned until Submit OTP leaves.
+        if (not app_form) and self._page_looks_like_otp_challenge(page):
+            try:
+                self._dismiss_stuck_portal_loading(page)
+            except Exception:
+                pass
+            self._show_handoff(page, "user_handoff_otp_or_captcha")
+            return {
+                "resumed": False,
+                "reason": "user_handoff_otp_or_captcha",
+                "message": self._handoff_user_message("user_handoff_otp_or_captcha"),
+            }
         if not self._finish_clear_resume(page):
             return {
                 "resumed": False,
                 "reason": "user_handoff_ambiguous_control",
                 "message": handoff_reason("user_handoff_ambiguous_control"),
             }
-        return {"resumed": True, "reason": "ready", "message": "The page was checked. Automation can continue."}
+        # Allow another observe/plan cycle on this page after human OTP/CAPTCHA.
+        session = getattr(self, "workflow_session", None)
+        if session is not None and isinstance(getattr(session, "observations", None), dict):
+            session.observations.clear()
+        try:
+            self.url = page.url or self.url
+        except Exception:
+            pass
+        return {
+            "resumed": True,
+            "reason": "ready",
+            "message": (
+                "Automation can continue on safe fields. "
+                "Choose RTO/Qualification yourself if still empty."
+            ),
+        }
 
     def open(self, url):
         from app.rendered_assist import assist_page_url
@@ -1617,6 +2301,17 @@ class BrowserSession:
         evidence = self._page_evidence(page)
         if evidence.get("read") is not True:
             return False
+        unfilled = bool(evidence.get("has_unfilled_otp") or evidence.get("has_unfilled_captcha"))
+        if unfilled:
+            return True
+        # The application is on screen and the challenge boxes are not empty.
+        # A leftover Submit OTP button must not pause the rest of the form.
+        if self._page_has_portal_profile_ids(page) or (
+            evidence.get("has_text_entry")
+            and not evidence.get("has_otp_control")
+            and not evidence.get("has_captcha_control")
+        ):
+            return False
         if evidence.get("has_otp_control") or evidence.get("has_captcha_control"):
             return True
         try:
@@ -1681,6 +2376,112 @@ class BrowserSession:
             return True
         return False
 
+    def _advance_generic_portal(self, page):
+        """One safe Apply/Start/Continue hop on an unfamiliar portal landing page.
+
+        Uses label + href only. Never OTP/CAPTCHA/payment/final Submit.
+        Not tied to one government site.
+        """
+        from app.safety_controller import (
+            ActionGateway,
+            assess_safe_link_navigation,
+            new_network_permit,
+        )
+
+        if page is None or self._actor != "ai" or self._handoff_required:
+            return False
+        if bool(getattr(self, "_generic_portal_hopped", False)):
+            return False
+        try:
+            candidates = page.evaluate(
+                """() => {
+                  const clean = (t) => String(t || "").replace(/\\s+/g, " ").trim();
+                  return Array.from(document.querySelectorAll("a[href],button,input[type=button]")).map((el) => {
+                    const r = el.getBoundingClientRect();
+                    return {
+                      kind: el.tagName.toLowerCase() === "a" ? "a" : "button",
+                      type: (el.getAttribute("type") || (el.tagName.toLowerCase() === "button" ? "button" : "")).toLowerCase(),
+                      label: clean(el.innerText || el.value || el.getAttribute("aria-label") || ""),
+                      href: el.getAttribute("href") || "",
+                      onclick: (el.getAttribute("onclick") || "").slice(0, 200),
+                      visible: !!(r.width && r.height),
+                    };
+                  }).filter((item) => item.label && item.visible);
+                }"""
+            ) or []
+        except Exception:
+            return False
+        evidence = self._page_evidence(page)
+        chosen = None
+        for item in candidates:
+            if not isinstance(item, dict):
+                continue
+            ok, _why = assess_safe_link_navigation(item, evidence)
+            if ok:
+                chosen = item
+                break
+            # Continue/Next buttons remain under progression rules.
+            from app.safety_controller import assess_progression
+
+            ok, _why = assess_progression(item, evidence)
+            if ok:
+                chosen = item
+                break
+        if not chosen:
+            return False
+        label = str(chosen.get("label") or "")
+        info = self._control_info(page, label) or chosen
+        allowed, _reason = ActionGateway.authorize(
+            {"action": "click", "target": label},
+            info,
+            "",
+            evidence,
+        )
+        if not allowed:
+            return False
+        self._network_permit = new_network_permit(page.url or "", document_any=True)
+        before = page.url or ""
+        try:
+            clicked = bool(
+                page.evaluate(
+                    """([label, href]) => {
+                      const clean = (t) => String(t || "").replace(/\\s+/g, " ").trim().toLowerCase();
+                      const want = clean(label);
+                      let el = null;
+                      if (href) {
+                        el = Array.from(document.querySelectorAll("a[href]")).find(
+                          (a) => (a.getAttribute("href") || "") === href
+                        );
+                      }
+                      if (!el) {
+                        el = Array.from(document.querySelectorAll(
+                          "a[href],button,input[type=button]"
+                        )).find((node) => clean(node.innerText || node.value || "") === want);
+                      }
+                      if (!el) return false;
+                      el.dispatchEvent(new MouseEvent("click", {
+                        bubbles: true, cancelable: true, view: window
+                      }));
+                      return true;
+                    }""",
+                    [label, str(chosen.get("href") or "")],
+                )
+            )
+        except Exception:
+            clicked = False
+        if not clicked:
+            return False
+        self._generic_portal_hopped = True
+        try:
+            page.wait_for_function(
+                "(before) => location.href !== before",
+                arg=before,
+                timeout=12000,
+            )
+        except Exception:
+            self._wait_page(page)
+        return True
+
     def _advance_learner_licence_portal(self, page):
         """Public learner-portal hops toward the LL application stage.
 
@@ -1697,46 +2498,174 @@ class BrowserSession:
         advanced = False
         already_ready = self._learner_application_ready(page)
         # When already on LL entry, skip further portal hops; still seed safe defaults.
-        href = ""
+        entry = None
         if not already_ready:
+            # Contactless dialog/links can appear shortly after state selection.
+            for _attempt in range(4):
+                try:
+                    entry = page.evaluate(
+                        """() => {
+                          const clean = (t) => String(t || "").replace(/\\s+/g, " ").trim().toLowerCase();
+                          const links = Array.from(document.querySelectorAll("a[href]"));
+                          const score = (a) => {
+                            const h = a.getAttribute("href") || "";
+                            const t = clean(a.textContent);
+                            if (t === "issue of learners licence" && /contactlessekyc/i.test(h)) return 8;
+                            if (/contactlessekyc\\.do/i.test(h) && /q=501/i.test(h)) return 7;
+                            if (/contactlessekyc\\.do/i.test(h) && /learner|ll\\b|शिक्षार्थी|learners|issue of learners/i.test(t)) return 6;
+                            if (/contactlessekyc\\.do/i.test(h) && /newlldet/i.test(h)) return 5;
+                            if (/contactlessekyc\\.do/i.test(h)) return 4;
+                            if (/newLLDet\\.do/i.test(h) && /apply for learner licence|application for new learner/i.test(t)) return 3;
+                            if (/newLLDet\\.do/i.test(h) && /learner|apply|ll\\b/i.test(t)) return 2;
+                            return 0;
+                          };
+                          links.sort((a, b) => score(b) - score(a));
+                          const best = links.find((a) => score(a) > 0);
+                          if (best) {
+                            return {
+                              mode: "href",
+                              href: best.getAttribute("href") || "",
+                              label: clean(best.textContent).slice(0, 120),
+                            };
+                          }
+                          // Known portal entry may be a JS button whose onclick opens contactless/newLLDet.
+                          const nodes = Array.from(document.querySelectorAll(
+                            "button,input[type=button],a,[role=button]"
+                          ));
+                          const wanted = nodes.find((el) => {
+                            const label = clean(el.innerText || el.value || "");
+                            if (label !== "issue of learners licence"
+                                && label !== "apply for learner licence"
+                                && label !== "application for new learner licence") {
+                              return false;
+                            }
+                            const dest = [
+                              el.getAttribute("href") || "",
+                              el.getAttribute("onclick") || "",
+                              el.form ? (el.form.getAttribute("action") || "") : "",
+                            ].join(" ");
+                            return /contactlessekyc\\.do|newLLDet\\.do/i.test(dest);
+                          });
+                          if (!wanted) return null;
+                          return {
+                            mode: "entry_control",
+                            href: wanted.getAttribute("href") || "",
+                            onclick: (wanted.getAttribute("onclick") || "").slice(0, 300),
+                            label: clean(wanted.innerText || wanted.value || "").slice(0, 120),
+                            id: wanted.id || "",
+                          };
+                        }"""
+                    )
+                except Exception:
+                    entry = None
+                if isinstance(entry, dict) and (entry.get("href") or entry.get("mode") == "entry_control"):
+                    break
+                try:
+                    page.wait_for_timeout(700)
+                except Exception:
+                    break
+                page = self._live_page()
+                if page is None:
+                    break
+        def _js_click_entry(href_value, label_value=""):
+            """Sarathi menu/dialog links often ignore Playwright actionability; use DOM click."""
+            before = page.url or ""
+            clicked = bool(
+                page.evaluate(
+                    """([href, label]) => {
+                      const clean = (t) => String(t || "").replace(/\\s+/g, " ").trim().toLowerCase();
+                      const wantHref = String(href || "");
+                      const wantLabel = clean(label);
+                      let el = null;
+                      if (wantHref) {
+                        el = Array.from(document.querySelectorAll("a[href]")).find(
+                          (a) => (a.getAttribute("href") || "") === wantHref
+                        );
+                      }
+                      if (!el && (wantLabel.includes("issue of learners") || wantHref.includes("contactlessekyc"))) {
+                        el = Array.from(document.querySelectorAll("a[href*='contactlessekyc']")).find(
+                          (a) => clean(a.innerText || "").includes("issue of learners")
+                        ) || document.querySelector("a[href*='contactlessekyc.do'][href*='q=501']");
+                      }
+                      if (!el && wantHref.toLowerCase().includes("newlldet")) {
+                        const links = Array.from(document.querySelectorAll("a[href*='newLLDet']"));
+                        el = links.find((a) => {
+                          const r = a.getBoundingClientRect();
+                          return r.width > 0 && r.height > 0;
+                        }) || links[0] || null;
+                      }
+                      if (!el && wantLabel) {
+                        el = Array.from(document.querySelectorAll(
+                          "a,button,input[type=button],[role=button]"
+                        )).find((node) => clean(node.innerText || node.value || "") === wantLabel);
+                      }
+                      if (!el) return false;
+                      el.dispatchEvent(new MouseEvent("click", {
+                        bubbles: true, cancelable: true, view: window
+                      }));
+                      return true;
+                    }""",
+                    [str(href_value or ""), str(label_value or "")],
+                )
+            )
+            if not clicked:
+                return False
             try:
-                href = page.evaluate(
-                    """() => {
-                      const links = Array.from(document.querySelectorAll("a[href]"));
-                      const score = (a) => {
-                        const h = a.getAttribute("href") || "";
-                        const t = (a.textContent || "").toLowerCase();
-                        if (/contactlessekyc\\.do/i.test(h) && /learner|ll\\b|शिक्षार्थी|learners/i.test(t)) return 4;
-                        if (/contactlessekyc\\.do/i.test(h) && /newlldet|q=501/i.test(h)) return 3;
-                        if (/contactlessekyc\\.do/i.test(h)) return 2;
-                        if (/newLLDet\\.do/i.test(h) && /learner|apply|ll\\b/i.test(t)) return 1;
-                        return 0;
-                      };
-                      links.sort((a, b) => score(b) - score(a));
-                      const best = links.find((a) => score(a) > 0);
-                      return best ? best.getAttribute("href") : "";
-                    }"""
+                page.wait_for_function(
+                    "(before) => location.href !== before",
+                    arg=before,
+                    timeout=15000,
                 )
             except Exception:
-                href = ""
-        if href:
+                self._wait_page(page)
+            return True
+
+        if isinstance(entry, dict) and entry.get("mode") == "href" and entry.get("href"):
+            href = str(entry.get("href") or "")
+            label = str(entry.get("label") or "")
             self._network_permit = new_network_permit(page.url or "", document_any=True)
-            try:
-                loc = page.locator(f"a[href=\"{href}\"]")
-                if loc.count() == 0:
-                    loc = page.locator("a[href*='contactlessekyc'], a[href*='newLLDet']")
-                with page.expect_navigation(timeout=45000, wait_until="domcontentloaded"):
-                    loc.first.click(force=True, timeout=8000)
+            if _js_click_entry(href, label):
                 advanced = True
-            except Exception:
+            else:
                 try:
-                    page.locator("a[href*='contactlessekyc'], a[href*='newLLDet']").first.click(
-                        force=True, timeout=5000
-                    )
-                    self._wait_page(page)
+                    loc = page.locator(f"a[href=\"{href}\"]")
+                    if loc.count() == 0:
+                        loc = page.locator(
+                            "a[href*='contactlessekyc.do'][href*='q=501'], "
+                            "a[href*='contactlessekyc'], a[href*='newLLDet']"
+                        )
+                    with page.expect_navigation(timeout=45000, wait_until="domcontentloaded"):
+                        loc.first.click(force=True, timeout=8000)
                     advanced = True
                 except Exception:
-                    pass
+                    try:
+                        page.locator(
+                            "a[href*='contactlessekyc.do'][href*='q=501'], a[href*='contactlessekyc']"
+                        ).first.click(force=True, timeout=5000)
+                        self._wait_page(page)
+                        advanced = True
+                    except Exception:
+                        pass
+            page = self._live_page()
+        elif isinstance(entry, dict) and entry.get("mode") == "entry_control":
+            # Destination-verified ISSUE/Apply control — click once with document permit.
+            self._network_permit = new_network_permit(page.url or "", document_any=True)
+            label = str(entry.get("label") or "ISSUE OF LEARNERS LICENCE")
+            try:
+                info = self._control_info(page, label) or {
+                    "kind": "button" if not entry.get("href") else "a",
+                    "type": "button",
+                    "label": label,
+                    "href": entry.get("href") or "",
+                    "onclick": entry.get("onclick") or "",
+                    "id": entry.get("id") or "",
+                }
+                allowed, _reason, info = self._gateway_authorize(page, "click", label, info)
+                if allowed and info:
+                    if _js_click_entry(info.get("href") or entry.get("href") or "", label):
+                        advanced = True
+            except Exception:
+                pass
             page = self._live_page()
 
         page = self._live_page()
@@ -1830,7 +2759,158 @@ class BrowserSession:
                 advanced = True
         except Exception:
             pass
+        # Choice-step Submit (submitOfNewLL) → personal details. Not final Submit:
+        # only when name/address portal ids are still absent (no free-text entry yet).
+        try:
+            page = self._live_page() or page
+            if page is not None and not self._page_has_portal_profile_ids(page):
+                if self._click_sarathi_choice_step_submit(page):
+                    advanced = True
+                    page = self._live_page() or page
+                    self._wait_page(page)
+        except Exception:
+            pass
         return advanced
+
+    def _seed_sarathi_auth_choice(self, page):
+        """Select saved Non-eKYC / Aadhaar radio when present. Never invent OTP."""
+        if page is None:
+            return False
+        choice = getattr(self, "_learner_choice", None) or {}
+        auth = str(choice.get("auth") or "").strip()
+        needle = {
+            "sarathi": "Sarathi Mobile",
+            "aadhaar": "Aadhaar Authentication",
+        }.get(auth.casefold(), auth)
+        if needle and self._check_containing(page, needle):
+            return True
+        # Prefer already-checked radio; else leave for the person.
+        try:
+            return bool(
+                page.evaluate(
+                    """() => {
+                      const radios = Array.from(document.querySelectorAll('input[type=radio]'));
+                      const auth = radios.filter((el) => {
+                        const label = (el.closest('label') && el.closest('label').innerText)
+                          || (el.id && (document.querySelector('label[for=\"'+el.id+'\"]')||{}).innerText)
+                          || '';
+                        const blob = [el.name, el.id, label].join(' ').toLowerCase();
+                        return /aadhaar|sarathi\\s*mobile|authentication/.test(blob);
+                      });
+                      if (!auth.length) return false;
+                      if (auth.some((el) => el.checked)) return true;
+                      const sarathi = auth.find((el) => {
+                        const label = (el.closest('label') && el.closest('label').innerText)
+                          || (el.id && (document.querySelector('label[for=\"'+el.id+'\"]')||{}).innerText)
+                          || '';
+                        return /sarathi\\s*mobile/i.test(label + ' ' + (el.id||'') + ' ' + (el.name||''));
+                      });
+                      // Only auto-pick Sarathi Mobile when that option exists and
+                      // nothing is checked — never force Aadhaar.
+                      if (!sarathi) return false;
+                      sarathi.checked = true;
+                      sarathi.dispatchEvent(new Event('input', {bubbles: true}));
+                      sarathi.dispatchEvent(new Event('change', {bubbles: true}));
+                      return !!sarathi.checked;
+                    }"""
+                )
+            )
+        except Exception:
+            return False
+
+    def _click_sarathi_choice_step_submit(self, page):
+        """Click intermediate choice-step Submit (licence type OR auth method).
+
+        Covers submitOfNewLL and plain Submit on Non-eKYC auth radios.
+        Requires visible choice controls and no free-text entry. Does not solve
+        CAPTCHA/OTP. Final personal-form Submit stays blocked elsewhere.
+        """
+        from urllib.parse import urljoin, urlsplit
+
+        from app.safety_controller import assess_progression, new_network_permit
+
+        if page is None or self._actor != "ai" or self._handoff_required:
+            return False
+        if self._visible_generate_otp(page):
+            return False
+        submit_sel = (
+            "#submitOfNewLL, input#submitOfNewLL, input[name='newll.submit'], "
+            "input[type='submit'][value='Submit'], button[type='submit']"
+        )
+        if page.locator(submit_sel).count() <= 0:
+            return False
+        # Seed auth radio before evidence / click when this is the Non-eKYC page.
+        self._seed_sarathi_auth_choice(page)
+        evidence = self._page_evidence(page)
+        if evidence.get("read") is not True:
+            return False
+        if evidence.get("has_text_entry"):
+            return False
+        if not evidence.get("has_choice_controls"):
+            return False
+        if evidence.get("has_unfilled_captcha") or evidence.get("has_unfilled_otp"):
+            return False
+        info = self._control_info(page, "Submit")
+        if not isinstance(info, dict):
+            info = {
+                "kind": "input",
+                "type": "submit",
+                "label": "Submit",
+                "id": "submitOfNewLL",
+                "name": "newll.submit",
+            }
+        # Choice-step progression check (same rule as safety tests).
+        allowed, reason = assess_progression(info, evidence)
+        if not allowed:
+            return False
+        form_method = str(info.get("form_method") or "post").lower() or "post"
+        action_url = urljoin(page.url or "", str(info.get("form_action") or page.url or ""))
+        path = urlsplit(action_url).path or urlsplit(page.url or "").path or "/"
+        if form_method == "post":
+            self._network_permit = new_network_permit(page.url or "", post_path=path)
+        else:
+            self._network_permit = new_network_permit(
+                page.url or "", document_path=path, query_exact=False
+            )
+        try:
+            page.evaluate(
+                "() => document.querySelectorAll('form').forEach((f) => f.setAttribute('data-fb-permit', '1'))"
+            )
+        except Exception:
+            pass
+        before = page.url or ""
+        before_sig = self._control_signature(page)
+        clicked = False
+        try:
+            with page.expect_navigation(timeout=25000, wait_until="domcontentloaded"):
+                page.locator(submit_sel).first.click(timeout=5000)
+            clicked = True
+        except Exception:
+            try:
+                page.locator(submit_sel).first.click(force=True, timeout=3000)
+                self._wait_page(page)
+                clicked = True
+            except Exception:
+                # Fallback: named Submit through the gateway (same intermediate rule).
+                clicked = self._click_named(page, "Submit")
+                if clicked:
+                    self._wait_page(page)
+        if not clicked:
+            return False
+        page = self._live_page() or page
+        after = ""
+        try:
+            after = str((page.url if page is not None else "") or "")
+        except Exception:
+            after = ""
+        if after and after != before:
+            return True
+        if self._page_has_portal_profile_ids(page):
+            return True
+        try:
+            return self._control_signature(page) != before_sig
+        except Exception:
+            return False
 
     def _dismiss_contactless(self, page):
         """Close contactless chrome only after learner entry was attempted when focused."""
@@ -2500,16 +3580,57 @@ class BrowserSession:
             return self._close_dialog(page)
         if name == "click":
             target = str(action.get("target") or "")
-            allowed, reason, _info = self._authorize(page, "click", target)
+            # _authorize/_deny already records a labeled handoff when denied.
+            allowed, _reason, info = self._authorize(page, "click", target)
             if not allowed:
-                self._show_handoff(page, reason)
                 return False
+            before = page.url or ""
             clicked = False
             try:
-                with page.expect_navigation(wait_until="domcontentloaded", timeout=5000):
+                with page.expect_navigation(wait_until="domcontentloaded", timeout=12000):
                     clicked = self._click_exact_link(page, target) or self._click_named(page, target)
             except Exception:
-                return clicked
+                # SPA or slow portals: click may have worked without a full navigation event.
+                clicked = clicked or self._click_exact_link(page, target) or self._click_named(page, target)
+            if not clicked:
+                # Universal fallback: DOM click by label/href (Playwright actionability is brittle).
+                try:
+                    clicked = bool(
+                        page.evaluate(
+                            """([label, href]) => {
+                              const clean = (t) => String(t || "").replace(/\\s+/g, " ").trim().toLowerCase();
+                              const want = clean(label);
+                              let el = null;
+                              if (href) {
+                                el = Array.from(document.querySelectorAll("a[href]")).find(
+                                  (a) => (a.getAttribute("href") || "") === href
+                                );
+                              }
+                              if (!el && want) {
+                                el = Array.from(document.querySelectorAll(
+                                  "a[href],button,input[type=button],input[type=submit],[role=button]"
+                                )).find((node) => clean(node.innerText || node.value || "") === want);
+                              }
+                              if (!el) return false;
+                              el.dispatchEvent(new MouseEvent("click", {
+                                bubbles: true, cancelable: true, view: window
+                              }));
+                              return true;
+                            }""",
+                            [target, str((info or {}).get("href") or "")],
+                        )
+                    )
+                except Exception:
+                    clicked = False
+            if clicked:
+                try:
+                    page.wait_for_function(
+                        "(before) => location.href !== before",
+                        arg=before,
+                        timeout=8000,
+                    )
+                except Exception:
+                    self._wait_page(page)
             return clicked
         if name == "select":
             value = str(action.get("value") or "")
@@ -2608,6 +3729,27 @@ class BrowserSession:
             self.registration_note = "typed_locally"
         return bool(typed)
 
+    def _ensure_formbharat_agent(self):
+        """Attach FormBharatAgent with default_provider for normal App Flow.
+
+        When a Gemini key exists, understand/plan run by default. Without a
+        key, NullModelProvider keeps rules-only fill — never invents values.
+        """
+        from app.form_workflow import WorkflowSession
+        from app.formbharat_agent import FormBharatAgent
+
+        if not isinstance(getattr(self, "workflow_session", None), WorkflowSession):
+            self.workflow_session = WorkflowSession()
+        agent = getattr(self, "formbharat_agent", None)
+        if not isinstance(agent, FormBharatAgent):
+            self.formbharat_agent = FormBharatAgent(workflow=self.workflow_session)
+        elif getattr(agent, "workflow", None) is not self.workflow_session:
+            try:
+                agent.workflow = self.workflow_session
+            except Exception:
+                pass
+        return self.formbharat_agent
+
     def apply_ai_guide(self, profile=None, learner_choice=None, decide=None, profile_id=None, board_context=None, registration_identity=None, proposer=None):
         """Let the model guide any open form; Python applies answers and safe Next.
 
@@ -2635,11 +3777,11 @@ class BrowserSession:
             self._show_handoff(page, "profile_document_mismatch")
             return page.content()
         choice = learner_choice if isinstance(learner_choice, dict) else {}
-        # AI-first: if no explicit proposer, use attached FormBharatAgent provider.
+        # Default AI-first: ensure agent+provider for every App Flow call.
+        agent = self._ensure_formbharat_agent()
         guide_proposer = proposer
         if guide_proposer is None:
-            agent = getattr(self, "formbharat_agent", None)
-            provider = getattr(agent, "provider", None) if agent is not None else None
+            provider = getattr(agent, "provider", None)
             if provider is not None and getattr(provider, "available", lambda: False)():
                 try:
                     from app.agent_brain import field_proposer
@@ -2704,6 +3846,13 @@ class BrowserSession:
                     self._advance_learner_licence_portal(page)
                     break
                 brief = self._page_brief(page, needles)
+                # Auth / licence choice Submit first — do not hand off as OTP
+                # while the only step left is intermediate Submit.
+                if not self._learner_application_ready(page):
+                    if self._click_sarathi_choice_step_submit(page):
+                        continue
+                    if self._try_safe_progression(page):
+                        continue
                 # CAPTCHA/OTP on a non-ready portal page → hand off; on ready page
                 # Universal Engine owns fill + CAPTCHA handoff.
                 if (
@@ -2715,6 +3864,9 @@ class BrowserSession:
                     )
                 ):
                     self._apply_saved_answers(page, choice, profile)
+                    # One more choice-submit attempt after seeding answers.
+                    if self._click_sarathi_choice_step_submit(page):
+                        continue
                     self._show_handoff(
                         page,
                         brief.get("protected_reason") or "user_handoff_protected_page",
@@ -2790,11 +3942,18 @@ class BrowserSession:
             page = self._live_page()
             brief = self._page_brief(page, needles)
             if brief.get("protected") or brief.get("otp") or self._asks_for_otp_or_captcha(page):
+                # Choice-step Submit (auth / licence) before OTP handoff.
+                if self._click_sarathi_choice_step_submit(page):
+                    acted = True
+                    continue
                 # Mobile and other safe profile fields still fill; CAPTCHA/OTP stay user-owned.
                 self._apply_saved_answers(page, choice, profile)
                 for _ in range(3):
                     self._fill_safe_profile_fields(page, profile)
                     page = self._live_page()
+                if self._click_sarathi_choice_step_submit(page):
+                    acted = True
+                    continue
                 self._show_handoff(
                     page,
                     brief.get("protected_reason") or "user_handoff_protected_page",
@@ -2866,30 +4025,361 @@ class BrowserSession:
             return []
         return actions
 
-    def _apply_universal_workflow(self, profile, profile_id=None, board_context=None, registration_identity=None, proposer=None):
-        """Fill and move through a generic form without a site-specific script.
+    def _merge_ai_plan_into_step(self, planned, session, evidence):
+        """Blend validated Gemini next_actions when Python has no safe advance.
 
-        Each page is planned again. A saved learner-licence walk is not used.
-        Session answers are not copied into the permanent profile.
+        Python remains authoritative: AI clicks still pass ActionGateway;
+        OTP/payment/final never auto-run. Soft AI failure leaves planned unchanged.
+        """
+        from app.safety_controller import ActionGateway, assess_safe_link_navigation
+
+        if not isinstance(planned, dict):
+            return {"plan": {}, "actions": []}
+        plan = dict(planned.get("plan") or {})
+        actions = list(planned.get("actions") or [])
+        packed = getattr(session, "last_ai_plan", None) if session is not None else None
+        if not isinstance(packed, dict) or not packed.get("ok"):
+            return {"plan": plan, "actions": actions}
+        ai_plan = packed.get("plan") or {}
+        if not isinstance(ai_plan, dict):
+            return {"plan": plan, "actions": actions}
+        has_click = any(item.get("action") == "click" for item in actions) or bool(plan.get("advance"))
+        if has_click:
+            return {"plan": plan, "actions": actions}
+        stop = str(plan.get("stop") or "")
+        if stop and stop not in {"", "no_safe_progress", "need_answer"}:
+            return {"plan": plan, "actions": actions}
+        for item in ai_plan.get("next_actions") or []:
+            if not isinstance(item, dict):
+                continue
+            name = str(item.get("action") or "").casefold()
+            target = str(item.get("target") or "").strip()
+            if name == "reobserve":
+                if not any(a.get("action") == "reobserve" for a in actions):
+                    actions.append({"action": "reobserve", "source": "ai_plan"})
+                return {"plan": plan, "actions": actions}
+            if name != "click" or not target:
+                continue
+            # Prefer live control metadata when the label is on the page brief.
+            control = {"kind": "button", "type": "button", "label": target}
+            page = self._live_page()
+            if page is not None:
+                info = self._control_info(page, target)
+                if isinstance(info, dict) and info:
+                    control = info
+            allowed, reason = ActionGateway.authorize(
+                {"action": "click", "target": target},
+                control,
+                "",
+                evidence if isinstance(evidence, dict) else {"read": True},
+            )
+            if not allowed and str(control.get("kind") or "").lower() in {"a", "link"}:
+                allowed, reason = assess_safe_link_navigation(control, evidence)
+            if not allowed:
+                continue
+            advance = {"action": "click", "target": target, "source": "ai_plan"}
+            plan["advance"] = advance
+            if stop == "no_safe_progress":
+                plan["stop"] = ""
+                plan["reason"] = ""
+            if not any(
+                a.get("action") == "click" and str(a.get("target") or "") == target
+                for a in actions
+            ):
+                actions.append(dict(advance))
+            break
+        return {"plan": plan, "actions": actions}
+
+    def _seed_profile_state_selection(self, page, profile):
+        """On portal state pickers, select profile.state via select — never invent RTO/vehicle.
+
+        Universal App Fill must not click state names (click allowlist blocks that).
+        Profile-backed <select> is the safe path used by learner_choice state seeding.
+        """
+        if page is None or self._actor != "ai" or self._handoff_required:
+            return False
+        if not isinstance(profile, dict):
+            return False
+        state = str(profile.get("state") or "").strip()
+        if not state:
+            return False
+        url = ""
+        try:
+            url = str(page.url or "")
+        except Exception:
+            url = ""
+        url_l = url.casefold()
+        on_state_page = "stateselection" in url_l or "stateselect" in url_l
+        has_option = False
+        try:
+            has_option = bool(self._has_select_option(page, state))
+        except Exception:
+            has_option = False
+        if not on_state_page and not has_option:
+            return False
+        if not has_option:
+            return False
+        before = url
+        result = self._commit_select(page, [state], navigate=True)
+        if result not in {"set", "already"}:
+            return False
+        self._mark_satisfied(state)
+        page = self._live_page()
+        after = ""
+        try:
+            after = str((page.url if page is not None else "") or "")
+        except Exception:
+            after = ""
+        if after and after != before:
+            self._wait_page(page)
+            return True
+        # onchange may have navigated slowly or already been selected
+        self._wait_page(page)
+        return True
+
+    def _form_is_fillable(self, page):
+        """True when safe profile fields are on screen and no empty OTP/CAPTCHA box."""
+        if page is None:
+            return False
+        try:
+            evidence = self._page_evidence(page)
+        except Exception:
+            return False
+        if evidence.get("read") is not True:
+            return False
+        if evidence.get("has_unfilled_captcha") or evidence.get("has_unfilled_otp"):
+            return False
+        if self._page_has_portal_profile_ids(page):
+            return True
+        if self._page_looks_like_otp_challenge(page):
+            return False
+        return bool(evidence.get("has_text_entry"))
+
+    def _select_unique_option_containing(self, page, element_id, needle):
+        """Select a dropdown only when one option clearly names the saved value."""
+        if page is None or not element_id or not needle or len(str(needle).strip()) < 3:
+            return False
+        try:
+            return bool(
+                page.evaluate(
+                    """([id, needle]) => {
+                      const el = document.getElementById(id);
+                      if (!el || el.tagName !== "SELECT") return false;
+                      const fold = (v) => String(v || "").replace(/\\s+/g, " ").trim().toLowerCase();
+                      const want = fold(needle);
+                      if (!want) return false;
+                      let pattern;
+                      try {
+                        pattern = new RegExp(
+                          "(^|[^a-z0-9])" + want.replace(/[.*+?^${}()|[\\]\\\\]/g, "\\\\$&") + "(?=[^a-z0-9]|$)",
+                          "i"
+                        );
+                      } catch (error) { return false; }
+                      const options = Array.from(el.options).filter((opt) => {
+                        const text = fold(opt.text);
+                        if (!text || text === "select" || text.startsWith("select ")) return false;
+                        return pattern.test(text);
+                      });
+                      if (options.length !== 1) return false;
+                      el.value = options[0].value;
+                      el.dispatchEvent(new Event("input", { bubbles: true }));
+                      el.dispatchEvent(new Event("change", { bubbles: true }));
+                      return fold(el.options[el.selectedIndex] && el.options[el.selectedIndex].text).includes(want);
+                    }""",
+                    [str(element_id), str(needle)],
+                )
+            )
+        except Exception:
+            return False
+
+    def _recover_fillable_page(self, page, profile):
+        """Keep filling a form that is already open. Do not stop for a stale OTP flag."""
+        page = self._live_page() or page
+        if not self._form_is_fillable(page):
+            return False
+        if self._handoff_required:
+            if not self._finish_clear_resume(page):
+                self._handoff_required = False
+                self._actor = "ai"
+        page = self._live_page() or page
+        if page is None or self._actor != "ai":
+            return False
+        choice = getattr(self, "_learner_choice", None) or {}
+        if isinstance(choice, dict) and str(choice.get("vehicle") or "").strip():
+            try:
+                self._choose_vehicle(page, str(choice.get("vehicle")))
+            except Exception:
+                pass
+        before_sig = ""
+        before_url = ""
+        try:
+            before_sig = self._control_signature(page)
+            before_url = str(page.url or "")
+        except Exception:
+            before_sig = ""
+        self._fill_safe_profile_fields(page, profile if isinstance(profile, dict) else {})
+        page = self._live_page() or page
+        progressed = False
+        try:
+            if self._try_safe_progression(page):
+                page = self._live_page() or page
+                after_url = str((page.url if page is not None else "") or "")
+                after_sig = self._control_signature(page) if page is not None else ""
+                progressed = bool(after_url and after_url != before_url) or bool(
+                    after_sig and after_sig != before_sig
+                )
+        except Exception:
+            progressed = False
+        if progressed:
+            self._recover_sig = ""
+            return True
+        previous = getattr(self, "_recover_sig", None)
+        if previous != before_sig:
+            self._recover_sig = before_sig
+            return True
+        return False
+
+    def _wait_for_release(self, page, seconds=150):
+        """Stay on this thread until the form is fillable or Edge Resume is pressed.
+
+        One wait per fill. OTP, CAPTCHA, payment, and final Submit stay with the person.
+        """
+        if getattr(self, "_human_wait_used", False):
+            return False
+        self._human_wait_used = True
+        import time
+
+        deadline = time.monotonic() + max(1, int(seconds))
+        while True:
+            page = self._live_page() or page
+            if page is None:
+                return False
+            otp = False
+            try:
+                otp = self._page_looks_like_otp_challenge(page)
+            except Exception:
+                otp = False
+            pending = False
+            try:
+                pending = bool(page.evaluate("() => !!window.__fbResumePending"))
+            except Exception:
+                pending = False
+            if self._form_is_fillable(page) and not otp:
+                try:
+                    page.evaluate("() => { window.__fbResumePending = false }")
+                except Exception:
+                    pass
+                if self._handoff_required:
+                    self._finish_clear_resume(page)
+                else:
+                    self._actor = "ai"
+                return self._actor == "ai"
+            if pending and not otp:
+                try:
+                    page.evaluate("() => { window.__fbResumePending = false }")
+                except Exception:
+                    pass
+                if self._handoff_required:
+                    self._finish_clear_resume(page)
+                return self._actor == "ai"
+            if time.monotonic() >= deadline:
+                return False
+            try:
+                page.wait_for_timeout(1200)
+            except Exception:
+                time.sleep(1.2)
+
+    def _apply_universal_workflow(self, profile, profile_id=None, board_context=None, registration_identity=None, proposer=None):
+        """Thin App Fill orchestrator: observe → agent_loop.run_cycle(browser=self) → handoff.
+
+        Planning, validation, ACT, and DOM readback are owned by FormBharatAgent
+        agent_cycle → agent_loop.run_cycle on this same BrowserSession.
+        A saved learner-licence walk is not used. Session answers are not copied
+        into the permanent profile.
         """
         from app.form_workflow import MAX_OBSERVATIONS, WorkflowSession
-        from app.generic_executor import step
+        from app.agent_loop import EXECUTION_PATH
 
-        if not isinstance(getattr(self, "workflow_session", None), WorkflowSession):
-            self.workflow_session = WorkflowSession()
+        # proposer retained for API compatibility; field proposer comes from agent.
+        _ = proposer
+
+        agent = self._ensure_formbharat_agent()
         session = self.workflow_session
+        if not isinstance(session, WorkflowSession):
+            self.workflow_session = WorkflowSession()
+            session = self.workflow_session
+            try:
+                agent.workflow = session
+            except Exception:
+                pass
         self._workflow_plan = None
         self._learner_focus = False
+        self._registration_context = board_context
+        self._registration_identity = registration_identity
         if self._handoff_required and not self.resume_when_clear():
             page = self._live_page()
-            return self._content(page) if page is not None else ""
-        for _ in range(6):
+            if not self._recover_fillable_page(page, profile) and not self._wait_for_release(page):
+                return self._content(page) if page is not None else ""
+        for _ in range(10):
             page = self._live_page()
-            if page is None or self._actor != "ai" or self._handoff_required:
+            if page is None or self._actor != "ai":
                 break
+            if (
+                page is not None
+                and self._visible_generate_otp(page)
+                and not self._page_has_portal_profile_ids(page)
+            ):
+                self._show_handoff(page, "user_handoff_otp_or_captcha")
+                if self._wait_for_release(page):
+                    continue
+                break
+            if self._handoff_required:
+                if self._recover_fillable_page(page, profile):
+                    continue
+                break
+            # Profile-proven state only — no RTO / vehicle invention.
+            if self._seed_profile_state_selection(page, profile):
+                page = self._live_page()
+                if page is None or self._actor != "ai" or self._handoff_required:
+                    break
+            # Public Sarathi licence menu / instruction Continues (not a second filler).
+            # Keep hopping until the fillable LL/DL application stage — do not ask
+            # Gemini to invent progress on empty instruction landings.
+            try:
+                portal_url = str((page.url if page is not None else "") or "").casefold()
+            except Exception:
+                portal_url = ""
+            if page is not None and ("sarathi" in portal_url or "parivahan" in portal_url):
+                for _hop in range(8):
+                    # Stop only when personal-detail portal fields exist (fname/…).
+                    # newLL_displayNewLL choice step is "ready" for CAPTCHA later but
+                    # still needs intermediate Submit before name fields appear.
+                    if self._page_has_portal_profile_ids(page):
+                        break
+                    before_hop = ""
+                    try:
+                        before_hop = str(page.url or "")
+                    except Exception:
+                        before_hop = ""
+                    hopped = self._advance_learner_licence_portal(page)
+                    page = self._live_page()
+                    if page is None or self._actor != "ai" or self._handoff_required:
+                        break
+                    after_hop = ""
+                    try:
+                        after_hop = str(page.url or "")
+                    except Exception:
+                        after_hop = ""
+                    if self._page_has_portal_profile_ids(page):
+                        break
+                    if not hopped:
+                        break
+                    if after_hop == before_hop and not self._learner_application_ready(page):
+                        break
+                if page is None or self._actor != "ai" or self._handoff_required:
+                    break
             from app.form_attachments import document_facts
             from app.page_observation import needs_vision, observe, page_marker
-            from app.safety_controller import _page_is_clear
 
             docs = None
             if isinstance(profile_id, int) and not isinstance(profile_id, bool):
@@ -2897,13 +4387,8 @@ class BrowserSession:
             brief = self._page_brief(page)
             evidence = self._page_evidence(page)
             otp_challenge = self._asks_for_otp_or_captcha(page)
-            # Application pages often include an OTP box beside normal fields.
-            # Fill safe profile fields always; gateway blocks OTP/CAPTCHA/password.
-            # OTP-only challenge pages still skip inventing values into secrets.
-            self._fill_safe_profile_fields(page, profile, documents=docs)
-            brief = self._page_brief(page)
-            evidence = self._page_evidence(page)
 
+            # OBSERVE only — no App-level prefill (run_cycle ACT owns safe fill).
             marker = page_marker(brief.get("url") or page.url or "", brief.get("controls") or [])
             dom = {
                 "url": brief.get("url") or page.url or "",
@@ -2921,6 +4406,9 @@ class BrowserSession:
             if observation.get("vision_stop"):
                 self._show_handoff(page, observation.get("vision_stop") or "user_handoff_ambiguous_control")
                 break
+            if evidence.get("read") is True and (brief.get("controls") or []):
+                self._unreadable_retries = 0
+
             file_fields = []
             text_fields = []
             for item in observation.get("fields") or []:
@@ -2928,8 +4416,6 @@ class BrowserSession:
                     file_fields.append(item)
                 else:
                     text_fields.append(item)
-            # OTP/password boxes stay in observation for handoff, but AI plans
-            # only over non-secret fields.
             safe_text_fields = []
             for item in text_fields:
                 blob = " ".join(
@@ -2947,225 +4433,216 @@ class BrowserSession:
             evidence_for_plan["page_text"] = brief.get("text") or ""
             text_view["evidence"] = evidence_for_plan
             application_fields_present = bool(safe_text_fields or file_fields)
-            # AI-first live path: understand + plan via ModelProvider when available.
-            # Python still validates; proposer below handles unmapped fields.
-            # Failures never invent values — workflow continues on rules.
-            # OTP beside application fields does not disable AI for safe fields.
-            agent = getattr(self, "formbharat_agent", None)
+
+            # OTP/CAPTCHA-only challenge page: never invent; hand to user.
+            # Exception: Sarathi licence-type choice step still needs intermediate
+            # Submit before personal fields (and CAPTCHA) appear.
+            if otp_challenge and not application_fields_present:
+                if self._click_sarathi_choice_step_submit(page):
+                    continue
+                if self._recover_fillable_page(page, profile):
+                    continue
+                if self._form_is_fillable(page):
+                    break
+                self._show_handoff(page, "user_handoff_otp_or_captcha")
+                if self._wait_for_release(page):
+                    continue
+                break
+
             if agent is not None and getattr(agent, "workflow", None) is not session:
                 try:
                     agent.workflow = session
                 except Exception:
                     pass
-            provider = getattr(agent, "provider", None) if agent is not None else None
-            if (
-                provider is not None
-                and getattr(provider, "available", lambda: False)()
-                and (application_fields_present or not otp_challenge)
-            ):
+            usage = getattr(agent, "usage", None) if agent is not None else None
+            if agent is not None and not isinstance(usage, dict):
                 try:
-                    from app import agent_brain
-
-                    usage = getattr(agent, "usage", None)
-                    understood = agent_brain.understand(
-                        provider,
-                        text_view,
-                        session=session,
-                        profile=profile,
-                        documents=docs,
-                        usage=usage,
-                    )
-                    session.last_ai_understanding = understood
-                    ai_u = (understood or {}).get("understanding") or {}
-                    if understood.get("ok") and ai_u.get("handoff"):
-                        self._show_handoff(
-                            page,
-                            understood.get("handoff_reason") or ai_u.get("handoff_reason") or "ai_handoff",
-                        )
-                        break
-                    planned_ai = agent_brain.plan(
-                        provider,
-                        text_view,
-                        session=session,
-                        profile=profile,
-                        documents=docs,
-                        understanding=ai_u if understood.get("ok") else None,
-                        usage=usage,
-                    )
-                    session.last_ai_plan = planned_ai
-                    ai_p = (planned_ai or {}).get("plan") or {}
-                    if planned_ai.get("ok") and ai_p.get("handoff"):
-                        self._show_handoff(
-                            page,
-                            planned_ai.get("handoff_reason") or ai_p.get("handoff_reason") or "ai_handoff",
-                        )
-                        break
+                    agent.usage = {
+                        "model_calls": 0,
+                        "model_errors": 0,
+                        "last_model_error": "",
+                    }
                 except Exception:
-                    session.last_ai_understanding = {"ok": False, "error": "brain_exception"}
-            # Ensure field_proposer is attached so unmapped labels can use Gemini
-            # when the live agent has a provider but apply_ai_guide passed none.
-            live_proposer = proposer
-            if live_proposer is None and provider is not None and getattr(provider, "available", lambda: False)():
+                    pass
+
+            before_url = str(observation.get("url") or page.url or "")
+            self._agent_execution_path = EXECUTION_PATH
+            cycle = {}
+            try:
+                cycle_payload = agent.run(
+                    "agent_cycle",
+                    observation=text_view,
+                    profile=profile if isinstance(profile, dict) else {},
+                    documents=docs,
+                    browser=self,
+                    act_mode="actions",
+                    profile_id=profile_id,
+                    board_context=board_context,
+                    registration_identity=registration_identity,
+                    user_intent="app_fill",
+                    state={
+                        "has_observation": True,
+                        "otp_challenge": bool(otp_challenge),
+                        "application_fields_present": application_fields_present,
+                    },
+                ) if agent is not None else None
+                if isinstance(cycle_payload, dict):
+                    cycle = cycle_payload.get("data") if isinstance(cycle_payload.get("data"), dict) else {}
+            except Exception:
+                cycle = {}
                 try:
-                    from app.agent_brain import field_proposer
-
-                    live_proposer = field_proposer(
-                        provider, usage=getattr(agent, "usage", None),
-                    )
+                    session.last_ai_understanding = {
+                        "ok": False,
+                        "error": "agent_cycle_exception",
+                        "handoff": False,
+                    }
                 except Exception:
-                    live_proposer = getattr(agent, "_semantic_ask", None)
-            planned = step(
-                text_view,
-                profile,
-                documents=docs,
-                session=session,
-                board_context=board_context,
-                registration_identity=registration_identity,
-                proposer=live_proposer,
-            )
-            plan = planned["plan"]
-            self._workflow_plan = plan
-            self._registration_context = board_context
-            self._registration_identity = registration_identity
-            registration_actions = [
-                item for item in planned.get("actions") or []
-                if item.get("source") == "registration" and item.get("action") == "type"
-            ]
-            page_clear, clear_reason = _page_is_clear(evidence) if evidence.get("read") is True else (False, "")
-            # Live challenge / unreadable still hand off. Cue-only protected text, or
-            # "nowhere left to click" on an already-filled clear page, must not flip to human.
-            # Registration numbers may still type on a protected page; profile fills do not.
-            # OTP beside normal application fields is not an immediate full-page stop —
-            # safe actions run first; user handoff for OTP follows afterward.
-            otp_only_challenge = bool(otp_challenge and not application_fields_present)
-            live_block = bool(
-                otp_only_challenge
-                or (brief.get("protected") and not page_clear and not application_fields_present)
-                or plan.get("stop") in {"unreadable", "bounded_retry"}
-                or (plan.get("stop") == "protected" and not page_clear and not application_fields_present)
-                or (plan.get("stop") == "no_safe_progress" and not page_clear)
-            )
-            if live_block:
-                for action in registration_actions:
-                    self._perform_action(page, action, profile)
-                self.registration_note = "typed_locally" if self._registration_done else "not_typed"
-                if otp_challenge and plan.get("stop") != "protected":
-                    self._workflow_plan = dict(plan)
-                    self._workflow_plan["stop"] = "protected"
-                    self._workflow_plan["reason"] = "user_handoff_protected_page"
-                self._show_handoff(
-                    page,
-                    plan.get("reason")
-                    or clear_reason
-                    or brief.get("protected_reason")
-                    or "user_handoff_protected_page",
-                )
-                break
-            defer_otp_handoff = bool(otp_challenge and application_fields_present)
-            if plan.get("stop") == "no_safe_progress" and page_clear:
-                # Finished forms with fields stay AI. Empty/error pages still hand off.
-                if not text_fields and not file_fields:
-                    self._show_handoff(
-                        page,
-                        plan.get("reason") or "user_handoff_no_safe_progress",
-                    )
-                break
-            if plan.get("stop") in {"unreadable", "bounded_retry"}:
-                self._show_handoff(page, plan.get("reason") or "user_handoff_ambiguous_progression")
-                break
-            # need_answer: still run deterministic fills for mapped profile keys.
-            # True gaps (education, unknown labels, files) keep need_answer.
-            if plan.get("stop") == "need_answer":
-                self._fill_safe_profile_fields(page, profile, documents=docs)
-                remaining = []
-                for question in plan.get("questions") or []:
-                    if not isinstance(question, dict):
-                        continue
-                    key = str(question.get("profile_key") or "").strip()
-                    # Only drop a false-positive empty-key ask when the profile
-                    # already supplied a value that safe-fill could write.
-                    if (
-                        question.get("kind") == "missing"
-                        and not key
-                        and self._question_already_filled(page, question, profile)
-                    ):
-                        continue
-                    remaining.append(question)
-                plan["questions"] = remaining
-                if not remaining and not file_fields:
-                    plan["stop"] = ""
-                    plan["reason"] = ""
+                    pass
+
+            self._last_agent_cycle = cycle if isinstance(cycle, dict) else {}
+            if isinstance(cycle, dict) and cycle.get("execution_path"):
+                self._agent_execution_path = cycle.get("execution_path")
+            plan = (cycle.get("plan") if isinstance(cycle, dict) else None) or {}
+            if isinstance(plan, dict):
                 self._workflow_plan = plan
-            actions = self._actions_for_plan(planned)
-            file_questions = []
-            if not self._handoff_required and not self._submission_blocked:
-                file_questions = self._review_live_files(
-                    page, file_fields, profile_id, session, show=False,
-                )
-                if file_questions:
-                    plan["questions"] = list(plan.get("questions") or []) + file_questions
-                    plan["stop"] = "need_answer"
-                    plan["reason"] = "a document needs a decision"
-                    plan["advance"] = None
-                    actions = [item for item in actions if item.get("action") != "click"]
-                    planned["actions"] = [
-                        item for item in planned["actions"] if item.get("action") != "click"
-                    ]
-                self._workflow_plan = plan
-            for action in actions:
-                if action.get("action") == "reobserve":
-                    break
-                overlay = dict(profile or {})
-                if action.get("source") == "session" and action.get("profile_key"):
-                    overlay[action["profile_key"]] = action.get("value")
-                self._planned_url = observation["url"]
-                self._planned_marker = self._brief_marker(brief)
-                before_controls = self._control_signature(page)
-                done = self._perform_action(page, action, overlay)
-                if done and action.get("action") == "select":
-                    self._wait_for_control_change(page, before_controls)
-                self._planned_url = None
-                self._planned_marker = None
-                if self._handoff_required or self._submission_blocked:
-                    break
-            if getattr(self, "_pending_offer", None) and not self._handoff_required:
-                self._show_attachment_consent(page, self._pending_offer)
+            self.registration_note = "typed_locally" if self._registration_done else "not_typed"
+
+            # No silent step() bypass — failed cycle hands off.
+            if not isinstance(cycle, dict) or (not cycle.get("ok") and not plan):
+                self._show_handoff(page, "agent_cycle_failed")
+                break
+
+            page = self._live_page() or page
             if self._handoff_required:
                 break
             if self._submission_blocked:
                 self._show_handoff(page, "network_action_blocked")
                 break
-            # After safe fills/actions, pause for user-owned OTP/CAPTCHA on mixed pages.
-            if defer_otp_handoff:
-                self._show_handoff(page, "user_handoff_otp_or_captcha")
-                break
-            fresh = self._page_brief(page)
+
+            if cycle.get("handoff"):
+                if self._recover_fillable_page(page, profile):
+                    continue
+                if self._form_is_fillable(page) and not self._page_looks_like_otp_challenge(page):
+                    if self._handoff_required:
+                        self._finish_clear_resume(page)
+                else:
+                    self._show_handoff(
+                        page,
+                        cycle.get("handoff_reason")
+                        or plan.get("reason")
+                        or brief.get("protected_reason")
+                        or "user_handoff_protected_page",
+                    )
+                    if self._wait_for_release(page):
+                        continue
+                    break
+
+            # Attachment consent UI stays App-owned (not an autofill planner).
+            file_questions = []
+            if file_fields and not self._handoff_required and not self._submission_blocked:
+                file_questions = self._review_live_files(
+                    page, file_fields, profile_id, session, show=False,
+                )
+                if file_questions:
+                    plan = dict(plan)
+                    plan["questions"] = list(plan.get("questions") or []) + file_questions
+                    plan["stop"] = "need_answer"
+                    plan["reason"] = "a document needs a decision"
+                    self._workflow_plan = plan
+            if getattr(self, "_pending_offer", None) and not self._handoff_required:
+                self._show_attachment_consent(page, self._pending_offer)
+
+            # Mixed page: an empty OTP/CAPTCHA still waits. A submitted challenge
+            # beside the open form does not stop the rest of the fill.
+            if otp_challenge and application_fields_present and self._page_looks_like_otp_challenge(page):
+                if self._recover_fillable_page(page, profile):
+                    continue
+                if self._form_is_fillable(page):
+                    if self._handoff_required:
+                        self._finish_clear_resume(page)
+                else:
+                    self._show_handoff(page, "user_handoff_otp_or_captcha")
+                    if self._wait_for_release(page):
+                        continue
+                    break
+
+            fresh = self._page_brief(page) if page is not None else {}
             if fresh.get("otp") or (
                 fresh.get("protected")
                 and fresh.get("protected_reason") == "user_handoff_protected_page"
             ):
-                self._show_handoff(
-                    page,
-                    fresh.get("protected_reason") or "user_handoff_protected_page",
-                )
-                break
+                if self._recover_fillable_page(page, profile):
+                    continue
+                if self._form_is_fillable(page) and not self._page_looks_like_otp_challenge(page):
+                    if self._handoff_required:
+                        self._finish_clear_resume(page)
+                else:
+                    self._show_handoff(
+                        page,
+                        fresh.get("protected_reason") or "user_handoff_protected_page",
+                    )
+                    if self._wait_for_release(page):
+                        continue
+                    break
+
             identity = observation.get("marker") or marker
             still_room = session.observations.get(identity, 0) < MAX_OBSERVATIONS
             pending_files = bool(file_questions) or bool(getattr(self, "_pending_offer", None))
-            if (
-                any(item.get("action") == "reobserve" for item in planned["actions"])
-                and still_room
-                and not pending_files
-            ):
-                continue
-            if plan.get("stop") == "need_answer":
+
+            stop = str(plan.get("stop") or "")
+            if stop == "need_answer" or pending_files:
                 self._network_permit = None
                 self._planned_url = None
                 self._planned_marker = None
                 break
-            if not any(item.get("action") == "click" for item in planned["actions"]):
+
+            if stop in {"unreadable", "bounded_retry"}:
+                retries = int(getattr(self, "_unreadable_retries", 0) or 0)
+                if retries < 1 and still_room:
+                    self._unreadable_retries = retries + 1
+                    self._wait_page(page)
+                    continue
+                self._unreadable_retries = 0
+                self._show_handoff(page, plan.get("reason") or "user_handoff_ambiguous_progression")
                 break
-            self._wait_page(page)
+
+            # Landing-only hop: explicit portal precondition, not a second planner.
+            if stop == "no_safe_progress" and not text_fields and not file_fields:
+                if self._advance_generic_portal(page):
+                    continue
+                self._show_handoff(page, plan.get("reason") or "user_handoff_no_safe_progress")
+                break
+
+            after_url = ""
+            try:
+                after_url = str((page.url if page is not None else "") or "")
+            except Exception:
+                after_url = ""
+            page_moved = bool(after_url and after_url != before_url)
+            actions = list(cycle.get("actions") or [])
+            had_click = any(
+                isinstance(item, dict) and item.get("action") == "click" for item in actions
+            )
+
+            # A Next that does not open a new page stops. Filling the same page
+            # does not: a clerk looks again and then presses Next.
+            if cycle.get("page_unchanged") or (had_click and not page_moved and not cycle.get("click_failed")):
+                break
+
+            filled_here = bool(cycle.get("verified"))
+            if page_moved and still_room and not pending_files:
+                self._wait_page(page)
+                continue
+            if (
+                (cycle.get("reobserve") or cycle.get("click_failed") or cycle.get("failed") or filled_here)
+                and still_room
+                and not pending_files
+                and (page_moved or filled_here)
+            ):
+                self._wait_page(page)
+                continue
+            break
+
         page = self._live_page()
         self.url = page.url if page is not None else self.url
         return self._content(page) if page is not None else ""
@@ -3367,9 +4844,43 @@ class BrowserSession:
             if any(word in text for word in ("pin", "zip", "email", "captcha", "otp", "name", "swdm")):
                 if "mobile" not in text and "phone" not in text:
                     return True
-        if key in {"name", "father_name", "mother_name"}:
+        if key in {"name", "father_name", "mother_name", "guardian_name"}:
             if any(word in text for word in ("pin", "mobile", "phone", "email", "otp", "captcha")):
                 return True
+        # Applicant first/middle/last/full boxes must never receive a relative's name.
+        if key in {"father_name", "mother_name", "guardian_name"}:
+            applicant_only = (
+                "fname", "mname", "lname", "newfullname", "firstname", "lastname",
+                "middlename", "givenname", "familyname",
+            )
+            relative_cue = (
+                "swd", "relname", "relation", "father", "mother", "guardian",
+                "record", "s/o", "d/o", "w/o", "son of", "daughter of",
+            )
+            if any(token in text for token in applicant_only) and not any(
+                token in text for token in relative_cue
+            ):
+                return True
+        # Relative / "as per records" boxes must never receive the applicant name.
+        if key == "name":
+            if any(
+                token in text
+                for token in (
+                    "swdm", "swdf", "swdl", "swdmm", "relname",
+                    "as per record", "asperrecord", "name as per",
+                    "father", "mother", "guardian",
+                )
+            ):
+                # Allow plain "name" labels; block only relative-tagged controls.
+                if any(
+                    token in text
+                    for token in (
+                        "swdm", "swdf", "swdl", "swdmm", "relname",
+                        "as per record", "asperrecord", "name as per",
+                        "father name", "mother name", "guardian name",
+                    )
+                ):
+                    return True
         return False
 
     def _read_control_value(self, page, info):
@@ -3984,6 +5495,12 @@ class BrowserSession:
                     return False
             return self._select_by_identity(page, info, value)
 
+        def has_id(element_id):
+            try:
+                return bool(page.evaluate("(id) => Boolean(document.getElementById(id))", element_id))
+            except Exception:
+                return False
+
         # Clear contaminated header/address pins that hold letters (e.g. surname).
         for pin_id in ("pincode", "pinCode", "presPinCode", "permPinCode", "applPinCode"):
             observed = self._read_control_value(
@@ -3992,7 +5509,32 @@ class BrowserSession:
             if observed and not re.fullmatch(r"\d{6}", observed.strip()):
                 self._clear_control_value(page, {"id": pin_id})
 
-        # Applicant name pieces only — never dump the full name into fname.
+        # Undo cross-person contamination before writing (applicant vs father).
+        for aid in ("fname", "mname", "lname", "newFullName"):
+            observed = self._read_control_value(
+                page, {"id": aid, "name": aid, "kind": "input", "type": "text"}
+            )
+            if not observed:
+                continue
+            if father and observed.casefold() == father.casefold():
+                self._clear_control_value(page, {"id": aid})
+            elif (
+                father
+                and aid == "mname"
+                and father.casefold() in observed.casefold()
+                and applicant
+                and observed.casefold() != (name_parts(applicant).get("middle") or "").casefold()
+            ):
+                self._clear_control_value(page, {"id": aid})
+        for rid in ("swdmName", "swdfName", "swdlName", "swdmMname", "swdMfName", "swdMlName"):
+            observed = self._read_control_value(
+                page, {"id": rid, "name": rid, "kind": "input", "type": "text"}
+            )
+            if observed and applicant and observed.casefold() == applicant.casefold():
+                self._clear_control_value(page, {"id": rid})
+
+        # Applicant name pieces only — never dump the full name into fname,
+        # and never write a relative's name into these ids.
         if applicant:
             parts = name_parts(applicant)
             first = parts.get("first") or ""
@@ -4005,7 +5547,8 @@ class BrowserSession:
                 applied = True
             if last and " " not in last and write_id("lname", last, "name"):
                 applied = True
-            if full and write_id("newFullName", full, "name"):
+            split_name_controls = any(has_id(item) for item in ("fname", "mname", "lname"))
+            if full and not split_name_controls and write_id("newFullName", full, "name"):
                 applied = True
 
         # Father/relation: only father_name. Never copy applicant pieces.
@@ -4024,7 +5567,10 @@ class BrowserSession:
             ):
                 if piece and " " not in piece and write_id(rid, piece, "father_name"):
                     applied = True
-            if write_id("swdmName", father, "father_name"):
+            # Full Name as per Records must be father when Relation=Father —
+            # never leave applicant name in swdmName.
+            split_father_controls = any(has_id(item) for item in ("swdfName", "swdlName", "swdmMname", "swdMfName", "swdMlName"))
+            if not split_father_controls and write_id("swdmName", father, "father_name"):
                 applied = True
         elif father and father.casefold() == applicant.casefold():
             # Unverified identical strings — leave relation name boxes alone.
@@ -4077,16 +5623,43 @@ class BrowserSession:
                     applied = True
         if district and write_id("placeOfBirth", district, "district"):
             applied = True
+        # Qualification only when the saved profile text matches one option.
+        qual = ""
+        for qkey in ("other_qualification", "graduation_degree", "diploma_name"):
+            qual = str(profile.get(qkey) or "").strip()
+            if qual:
+                break
+        if qual:
+            for qid in ("eduQual", "qualification"):
+                if self._select_by_identity(
+                    page,
+                    {"id": qid, "name": qid, "kind": "select", "type": "select"},
+                    qual,
+                ):
+                    applied = True
+        # RTO only when exactly one office name contains the saved district.
+        if district and self._select_unique_option_containing(page, "licenceFromRTO", district):
+            applied = True
 
         if dob:
             dob_text = format_dob(dob, {"id": "dateOfBirth", "type": "text"})
-            if dob_text and write_id("dateOfBirth", dob_text, "dob"):
-                applied = True
+            if dob_text:
+                observed_dob = self._read_control_value(
+                    page,
+                    {"id": "dateOfBirth", "name": "dateOfBirth", "kind": "input", "type": "text"},
+                )
+                # Always correct a mismatched DOB from the verified profile.
+                if not observed_dob or observed_dob.strip() != dob_text:
+                    if write_id("dateOfBirth", dob_text, "dob"):
+                        applied = True
+                elif write_id("dateOfBirth", dob_text, "dob"):
+                    applied = True
             years = age_years(dob)
             if years and write_id("age", years, "dob"):
                 applied = True
         if gender and self._check_gender_radio(page, gender, {"id": "gender1", "name": "gender"}):
             applied = True
+        # Never invent identification marks / blood group / qualification / RTO.
         return applied
 
     def _check_named_checkbox(self, page, identities):

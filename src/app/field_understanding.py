@@ -288,6 +288,11 @@ def _contact_preference(field, profile):
     )
 
 
+_RELATIVE_ROLES = frozenset(
+    {"father", "mother", "guardian", "spouse", "representative"},
+)
+
+
 def _people(tokens):
     found = set()
     joined = " ".join(tokens)
@@ -304,6 +309,40 @@ def _people(tokens):
     if _hit(tokens, _REPRESENTATIVE):
         found.add("representative")
     return found
+
+
+def _people_in_text(text):
+    """Person cues from a caption zone; not gated by short-label cleanliness."""
+    return _people(_tokens(text))
+
+
+def _relative_roles_in_text(*texts):
+    found = set()
+    for text in texts:
+        found |= _people_in_text(text) & _RELATIVE_ROLES
+    return found
+
+
+def _label_pins_one_relative(own_text, attribute_text):
+    """True when the box label itself names exactly one relative, not the applicant."""
+    zone = _people_in_text(own_text) | _people_in_text(attribute_text)
+    relatives = zone & _RELATIVE_ROLES
+    return len(relatives) == 1 and "applicant" not in zone
+
+
+def _applicant_and_relative_conflict(own_text, attribute_text, row_text, section_text, relation_text=""):
+    """Both applicant and relative cues across zones — ambiguous unless the label pins one relative."""
+    if _label_pins_one_relative(own_text, attribute_text):
+        return False
+    context = set()
+    for text in (own_text, attribute_text, row_text, section_text, relation_text):
+        context |= _people_in_text(text)
+    relatives = context & _RELATIVE_ROLES
+    if "applicant" in context and relatives:
+        return True
+    if len(relatives) > 1 and not _label_pins_one_relative(own_text, attribute_text):
+        return True
+    return False
 
 
 def _name_piece(tokens):
@@ -499,8 +538,28 @@ def understand_field(field, model_hint=None, profile=None, documents=None):
         "applmobileno": ("contact", "mobile", ""),
         "relationtype": ("choice", "father_name", "father"),
     }
-    # RTO and qualification: never invent from district/name — leave empty.
-    if portal_id in {"licencefromrto", "rto", "rtooffice", "eduqual", "qualification"}:
+    # RTO / vehicle / alternate-licence / free-text marks: never invent.
+    if portal_id in {
+        "licencefromrto",
+        "rto",
+        "rtooffice",
+        "rtoflag",
+        "ekycrtoflag",
+        "eduqual",
+        "qualification",
+        "dldateofbirth",
+        "lldateofbirth",
+        "entercdlnumber",
+        "enterllnumber",
+        "dlno",
+        "llno",
+        "reflicencenumber",
+        "identificationmarks1",
+        "identificationmarks2",
+        "idmark1",
+        "idmark2",
+        "bloodgroup",
+    }:
         return _empty("no verified profile key for this portal control")
     if portal_id in portal_aliases:
         concept, key, person = portal_aliases[portal_id]
@@ -630,7 +689,8 @@ def understand_field(field, model_hint=None, profile=None, documents=None):
 
     relatives = set()
     for people in (own_people, attribute_people, row_people, section_people):
-        relatives |= people & {"father", "mother", "guardian", "spouse", "representative"}
+        relatives |= people & _RELATIVE_ROLES
+    relatives |= _relative_roles_in_text(own_text, attribute_text, row_text, section_text)
     relatives |= relation_people
     if len(relatives) > 1 or (relatives and _hit(own + row + section, _UNSETTLED) and not relation_people):
         rejected = reject_hint("more than one person is named, so none was chosen")
@@ -658,14 +718,77 @@ def understand_field(field, model_hint=None, profile=None, documents=None):
             name_piece=piece,
         )
 
+    # "Full Name as per Records" on LL / identity forms is the relative's name
+    # once Relation is chosen — never default to the applicant.
+    # Do not require name_field: "records" is outside the name-token allowlist.
+    records_name = (
+        (_hit(own, _NAME_WORDS) or _hit(own, set(_PIECE_WORDS)))
+        and (
+            _hit(own, _stem_set("record", "records"))
+            or "as per record" in transliterate(own_text)
+            or "name as per" in transliterate(own_text)
+        )
+    )
+    if records_name:
+        if len(relatives) == 1:
+            person = next(iter(relatives))
+            return _decision(
+                "person_name",
+                _person_key(person),
+                person=person,
+                name_piece=piece or "full",
+                reason="name_as_per_records_relative",
+            )
+        if relation_people:
+            person = next(iter(relation_people))
+            return _decision(
+                "person_name",
+                _person_key(person),
+                person=person,
+                name_piece=piece or "full",
+                reason="name_as_per_records_relative",
+            )
+        return _decision(
+            "person_name",
+            reason="relation name as per records needs a chosen relation",
+            ambiguous=True,
+            name_piece=piece or "full",
+        )
+
+    if name_field and _applicant_and_relative_conflict(
+        own_text, attribute_text, row_text, section_text, relation_text
+    ):
+        rejected = reject_hint("both the applicant and a relative were named")
+        return rejected or _decision(
+            "person_name",
+            reason="both the applicant and a relative were named",
+            ambiguous=True,
+            name_piece=piece,
+        )
+
     person = ""
     named_people = own_people | attribute_people | row_people | section_people | relation_people
+    context_people = set()
+    for text in (own_text, attribute_text, row_text, section_text):
+        context_people |= _people_in_text(text)
+    context_people |= relation_people
+    context_relatives = context_people & _RELATIVE_ROLES
     if len(relatives) == 1 and name_field:
         person = next(iter(relatives))
     elif name_field and "applicant" in named_people:
         person = "applicant"
-    elif name_field:
+    elif name_field and len(context_relatives) == 1 and "applicant" not in context_people:
+        person = next(iter(context_relatives))
+    elif name_field and not context_relatives:
         person = "applicant"
+    elif name_field and context_relatives:
+        rejected = reject_hint("the person for this name was not clear from context")
+        return rejected or _decision(
+            "person_name",
+            reason="the person for this name was not clear from context",
+            ambiguous=True,
+            name_piece=piece,
+        )
 
     if person:
         key = _person_key(person)
@@ -909,6 +1032,18 @@ def both_places_present(fields):
 def _hint_mentioned(hint, tokens):
     """Whether the box actually says the fact a model suggested."""
     if hint == "name":
+        if _people(tokens) & _RELATIVE_ROLES:
+            return False
+        latin = transliterate(" ".join(tokens))
+        if re.search(
+            r"name\s+of\s+(father|mother|guardian|spouse|husband|wife|parent)",
+            latin,
+        ):
+            return False
+        if _hit(tokens, _stem_set("record", "records")) and (
+            _hit(tokens, _NAME_WORDS) or bool(_name_piece(tokens))
+        ):
+            return False
         return _hit(tokens, _NAME_WORDS | _APPLICANT) or bool(_name_piece(tokens))
     if hint == "father_name":
         return _hit(tokens, _FATHER)

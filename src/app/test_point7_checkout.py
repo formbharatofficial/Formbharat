@@ -1,5 +1,10 @@
 """Point 7 checkout. Fake transport only. No Razorpay network."""
 
+import io
+import json
+import logging
+from urllib import error
+
 from flask import Flask, session
 
 from app.testing_access import bind_test_session
@@ -13,6 +18,7 @@ from app.fill_fee import (
     create_fee,
     create_test_order,
     payment_state,
+    razorpay_config_report,
     record_checkout_event,
 )
 
@@ -114,6 +120,94 @@ def test_missing_and_live_credentials_are_refused(monkeypatch, tmp_path):
             assert "not available" in str(error)
         else:
             raise AssertionError("live checkout was allowed")
+
+
+def test_razorpay_config_report_is_format_only(monkeypatch, tmp_path):
+    _app(monkeypatch, tmp_path, key="rzp_test_okkey12", secret="ok-secret-value")
+    good = razorpay_config_report()
+    assert good["ok"] is True
+    assert good["mode"] == "test"
+    assert "ok-secret" not in str(good)
+    assert "rzp_test_okkey12" not in str(good)
+
+    monkeypatch.setenv("FORMBHARAT_RAZORPAY_KEY_SECRET", "x" * 112)
+    long_ok = razorpay_config_report()
+    assert long_ok["ok"] is True
+    assert "secret_length" not in long_ok["issues"]
+    assert "x" * 8 not in str(long_ok)
+
+    monkeypatch.setenv("FORMBHARAT_RAZORPAY_KEY_SECRET", "")
+    empty = razorpay_config_report()
+    assert empty["ok"] is False
+    assert empty["mode"] == "missing"
+    assert "secret_missing" in empty["issues"]
+
+    monkeypatch.setenv("FORMBHARAT_RAZORPAY_KEY_ID", "rzp_live_blocked12")
+    monkeypatch.setenv("FORMBHARAT_RAZORPAY_KEY_SECRET", "still-a-secret")
+    live = razorpay_config_report()
+    assert live["ok"] is False
+    assert live["mode"] == "refused"
+    assert "key_id_live_refused" in live["issues"]
+
+    monkeypatch.setenv("FORMBHARAT_RAZORPAY_KEY_ID", "not_a_razorpay_key")
+    monkeypatch.setenv("FORMBHARAT_RAZORPAY_KEY_SECRET", "still-a-secret")
+    bad_prefix = razorpay_config_report()
+    assert bad_prefix["ok"] is False
+    assert "key_id_prefix" in bad_prefix["issues"]
+    assert "still-a-secret" not in str(bad_prefix)
+
+
+def test_http_error_is_logged_sanitized_and_surfaced(monkeypatch, tmp_path, caplog):
+    app = _app(monkeypatch, tmp_path)
+
+    class FakeHTTPError(error.HTTPError):
+        def __init__(self):
+            super().__init__(
+                url="https://api.razorpay.com/v1/orders",
+                code=401,
+                msg="Unauthorized",
+                hdrs=None,
+                fp=io.BytesIO(
+                    json.dumps(
+                        {
+                            "error": {
+                                "code": "BAD_REQUEST_ERROR",
+                                "description": "Authentication failed",
+                            }
+                        }
+                    ).encode("utf-8")
+                ),
+            )
+
+    def fake_open(_req, timeout=20):
+        raise FakeHTTPError()
+
+    monkeypatch.setattr(
+        fill_fee.request,
+        "build_opener",
+        lambda *_args, **_kwargs: type(
+            "Opener",
+            (),
+            {"open": staticmethod(fake_open)},
+        )(),
+    )
+    with app.test_request_context("/"), caplog.at_level(logging.WARNING):
+        bind_test_session(session, 1)
+        fee = create_fee(1, 1, "upi")
+        try:
+            create_test_order(fee["id"])
+        except FillFeeError as exc:
+            assert "HTTP 401" in str(exc)
+        else:
+            raise AssertionError("HTTP failure was accepted")
+        stored = fill_fee.get_fee(fee["id"])
+    assert stored["provider_order_id"] == ""
+    assert stored["status"] == "unpaid"
+    joined = " ".join(rec.getMessage() for rec in caplog.records)
+    assert "http_status=401" in joined
+    assert "BAD_REQUEST_ERROR" in joined
+    assert "Authentication failed" in joined
+    assert "local-test-secret" not in joined
 
 
 def test_cancel_can_retry_without_a_second_application(monkeypatch, tmp_path):
