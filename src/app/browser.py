@@ -117,6 +117,76 @@ def _district_needles(value):
     return needles
 
 
+# Shared by select writers. Exact option wins. Two partial matches stay blank.
+_SELECT_HELPERS_JS = """
+const fbFold = (value) => String(value || "").replace(/\\s+/g, " ").trim().toLowerCase();
+const fbPlaceholder = (text) => {
+  const folded = fbFold(text);
+  return !folded || folded === "select" || folded.startsWith("select ") || folded.startsWith("--") || folded.startsWith("choose ");
+};
+const fbChooseOption = (select, needles) => {
+  const list = Array.isArray(needles) ? needles : [needles];
+  for (const needle of list) {
+    const want = fbFold(needle);
+    if (!want || want.startsWith("--")) continue;
+    const matches = [];
+    for (const option of Array.from(select.options || [])) {
+      const text = fbFold(option.text);
+      const value = fbFold(option.value);
+      if (fbPlaceholder(text)) continue;
+      const exact = text === want || value === want;
+      if (exact || text.includes(want)) matches.push({option, exact});
+    }
+    const exacts = matches.filter((item) => item.exact);
+    if (exacts.length === 1) return exacts[0].option;
+    if (exacts.length > 1) return null;
+    if (matches.length === 1) return matches[0].option;
+  }
+  return null;
+};
+const fbIsCascade = (select) => {
+  const handler = String(select.getAttribute("onchange") || select.onchange || "");
+  if (!/submit\\s*\\(/.test(handler)) return false;
+  let labelled = "";
+  if (select.id) {
+    const lab = document.querySelector('label[for="' + String(select.id).replace(/"/g, "") + '"]');
+    if (lab) labelled = String(lab.innerText || "");
+  }
+  const parent = select.closest("tr, label, li");
+  const row = parent ? String(parent.innerText || "").slice(0, 160) : "";
+  const idn = [select.id, select.name, select.getAttribute("aria-label") || "", row, labelled].join(" ").toLowerCase();
+  // stfNameId / stName is the state picker on stateSelection.do.
+  if (!/state|district|stcode|stcd|stfnameid|\\bstname\\b/.test(idn)) return false;
+  const form = select.form;
+  if (!form) return false;
+  const blob = ((form.getAttribute("action") || "") + " " + (form.id || "") + " " + (form.getAttribute("name") || "")).toLowerCase();
+  if (/payment|paynow|finalsubmit|password|passwd/.test(blob)) return false;
+  return true;
+};
+const fbArmCascade = (select) => {
+  if (!fbIsCascade(select)) return false;
+  select.form.setAttribute("data-fb-permit", "1");
+  return true;
+};
+const fbApplySelect = (select, option) => {
+  const current = select.options[select.selectedIndex];
+  if (current && fbFold(current.text) === fbFold(option.text) && String(select.value) === String(option.value)) return "already";
+  select.value = option.value;
+  fbArmCascade(select);
+  if (typeof select.onchange === "function") {
+    select.onchange();
+  } else {
+    select.dispatchEvent(new Event("input", { bubbles: true }));
+    select.dispatchEvent(new Event("change", { bubbles: true }));
+    if (window.jQuery) {
+      try { window.jQuery(select).trigger("change"); } catch (error) {}
+    }
+  }
+  return "set";
+};
+"""
+
+
 def _same_value(observed, expected, fold=False):
     """Whether the page already shows the value; choices ignore doubled letters."""
     if observed is None:
@@ -138,6 +208,42 @@ class Browser:
 
     _EDGE_EXECUTABLE = r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"
 
+    @staticmethod
+    def resolve_browser_executable():
+        """Prefer installed Edge. On a machine without that path, use Chrome.
+
+        Windows keeps the Edge path. This does not switch the owner's PC to
+        another browser when Edge is installed.
+        """
+        candidates = []
+        env = os.environ.get("FORMBHARAT_BROWSER_EXECUTABLE", "").strip()
+        if env:
+            candidates.append(env)
+        candidates.append(Browser._EDGE_EXECUTABLE)
+        candidates.extend((
+            r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+            "/usr/bin/microsoft-edge",
+            "/usr/bin/microsoft-edge-stable",
+            "/usr/bin/google-chrome",
+            "/usr/bin/google-chrome-stable",
+            "/usr/bin/chromium",
+            "/usr/bin/chromium-browser",
+        ))
+        for path in candidates:
+            if path and os.path.isfile(path):
+                return path
+        return ""
+
+    @staticmethod
+    def _launch_kwargs(headless):
+        kwargs = {"headless": bool(headless)}
+        executable = Browser.resolve_browser_executable()
+        if executable:
+            kwargs["executable_path"] = executable
+        if os.name != "nt":
+            kwargs["args"] = ["--no-sandbox", "--disable-dev-shm-usage"]
+        return kwargs
+
     def open(self, url):
         if not isinstance(url, str) or not url.strip():
             raise ValueError("url must be a non-empty string")
@@ -145,10 +251,7 @@ class Browser:
         from playwright.sync_api import sync_playwright
 
         with sync_playwright() as playwright:
-            browser = playwright.chromium.launch(
-                headless=True,
-                executable_path=self._EDGE_EXECUTABLE,
-            )
+            browser = playwright.chromium.launch(**Browser._launch_kwargs(True))
             try:
                 page = browser.new_page()
                 page.goto(url, wait_until="load")
@@ -247,8 +350,7 @@ class BrowserSession:
         self._drop_browser()
         self._playwright = sync_playwright().start()
         self._browser = self._playwright.chromium.launch(
-            headless=str(self.url or "").lower().startswith("file:"),
-            executable_path=Browser._EDGE_EXECUTABLE,
+            **Browser._launch_kwargs(str(self.url or "").lower().startswith("file:"))
         )
         self._context = self._browser.new_context(service_workers="block")
         self._context.route("**/*", self._guard_network_request)
@@ -315,6 +417,7 @@ class BrowserSession:
                 const markHumanOtp = () => {
                     humanHandoff = true;
                     lastHumanChallenge = Date.now();
+                    window.__fbHumanOtpAt = Date.now();
                     document.cookie = "fb_human_otp=1; path=/; max-age=180; samesite=lax";
                 };
                 const humanMaySubmit = (form) => {
@@ -388,7 +491,9 @@ class BrowserSession:
                     if (given !== secret) return "denied";
                     humanHandoff = true;
                     armLoadingWatch();
-                    clearStuckLoading();
+                    // Do not clear Loading here. Sarathi Generate OTP needs that
+                    // overlay; removing it at handoff start resets the portal and
+                    // the SMS request never leaves the browser.
                     let box = document.getElementById("formbharat-safety-handoff");
                     if (!box) {
                         box = document.createElement("div");
@@ -413,6 +518,8 @@ class BrowserSession:
                     if (given !== secret) return "denied";
                     humanHandoff = false;
                     resumeRequested = false;
+                    window.__fbHumanOtpAt = 0;
+                    document.cookie = "fb_human_otp=; path=/; max-age=0; samesite=lax";
                     const box = document.getElementById("formbharat-safety-handoff");
                     if (box && box.parentNode) box.parentNode.removeChild(box);
                     return secret + ":ended";
@@ -1046,9 +1153,11 @@ class BrowserSession:
             self._wire_live_resume_click_hint(page)
         except Exception:
             pass
-        # Stuck portal "Loading..." overlays block OTP Submit — clear them for the person.
+        # A stuck overlay may hide Submit OTP after the code was sent.
+        # Do not clear it on the Generate OTP step: that overlay is how
+        # Sarathi shows the request, and removing it resets the portal.
         try:
-            if self._page_looks_like_otp_challenge(page):
+            if self._otp_entry_visible(page):
                 self._dismiss_stuck_portal_loading(page)
         except Exception:
             pass
@@ -1075,6 +1184,21 @@ class BrowserSession:
                     return cue.test(text);
                   });
                 }"""
+            ))
+        except Exception:
+            return False
+
+    def _otp_entry_visible(self, page):
+        """True when an OTP box is already on the page (the person must type it)."""
+        if page is None:
+            return False
+        try:
+            return bool(page.evaluate(
+                """() => Array.from(document.querySelectorAll("input, textarea")).some((el) => {
+                    const blob = [el.id, el.name, el.placeholder, el.getAttribute("aria-label"), el.getAttribute("autocomplete")]
+                      .join(" ").toLowerCase();
+                    return /\\botp\\b|one-time|one time/.test(blob);
+                })"""
             ))
         except Exception:
             return False
@@ -1173,17 +1297,10 @@ class BrowserSession:
             return bool(
                 page.evaluate(
                     """() => {
-                      if (window.__fbLoadingWatchArmed) {
-                        try {
-                          document.querySelectorAll(
-                            '.blockUI, .blockOverlay, .ui-widget-overlay, .modal-backdrop'
-                          ).forEach((el) => el.remove());
-                          if (window.jQuery && jQuery.unblockUI) jQuery.unblockUI();
-                        } catch (e) {}
-                        return true;
-                      }
+                      if (window.__fbLoadingWatchArmed) return true;
                       window.__fbLoadingWatchArmed = true;
                       const clear = () => {
+                        if (window.__fbHumanOtpAt && Date.now() - window.__fbHumanOtpAt < 20000) return;
                         try {
                           document.querySelectorAll(
                             '.blockUI, .blockOverlay, .ui-widget-overlay, .modal-backdrop'
@@ -1197,9 +1314,12 @@ class BrowserSession:
                           if (window.jQuery && jQuery.unblockUI) jQuery.unblockUI();
                         } catch (e) {}
                       };
-                      clear();
                       let seenAt = 0;
                       setInterval(() => {
+                        if (window.__fbHumanOtpAt && Date.now() - window.__fbHumanOtpAt < 20000) {
+                          seenAt = 0;
+                          return;
+                        }
                         const blocked = document.querySelector('.blockUI, .blockOverlay')
                           || Array.from(document.querySelectorAll('body *')).some((el) => {
                             const text = String(el.innerText || '').replace(/\\s+/g, ' ').trim();
@@ -1207,7 +1327,7 @@ class BrowserSession:
                           });
                         if (!blocked) { seenAt = 0; return; }
                         if (!seenAt) seenAt = Date.now();
-                        if (Date.now() - seenAt >= 8000) { clear(); seenAt = 0; }
+                        if (Date.now() - seenAt >= 20000) { clear(); seenAt = 0; }
                       }, 1000);
                       return true;
                     }"""
@@ -1301,8 +1421,13 @@ class BrowserSession:
         )
         # Captcha + Generate OTP is the step before an OTP box exists.
         # Telling the person to press Submit OTP here makes them restart the form.
+        generate_visible = False
+        try:
+            generate_visible = bool(page is not None and self._visible_generate_otp(page))
+        except Exception:
+            generate_visible = False
         generate_otp_step = (
-            "generate otp" in page_blob
+            (generate_visible or "generate otp" in page_blob)
             and "enter otp" not in page_blob
             and "otp has been sent" not in page_blob
         )
@@ -1832,6 +1957,85 @@ class BrowserSession:
         except Exception:
             return False
 
+    def _prepare_cascade_permit(self, page, identity="", name="", needles=None):
+        """Allow one form.submit() from a state or district select.
+
+        Sarathi posts the page from the select's onchange. Without a permit
+        the network guard aborts that POST and the district list never loads.
+        Payment and final-submit actions are not armed.
+        """
+        from app.safety_controller import _HANDOFF_FORBIDDEN_ENDPOINT, _endpoint
+
+        try:
+            probe = page.evaluate(
+                "(args) => {\n" + _SELECT_HELPERS_JS + """
+                const id = args[0], name = args[1], needles = args[2] || [];
+                let el = id ? document.getElementById(id) : null;
+                if (!el && name) {
+                  const safe = String(name).replace(/\\\\/g, "\\\\\\\\").replace(/"/g, '\\\\"');
+                  el = document.querySelector('select[name="' + safe + '"]');
+                }
+                if (!el && needles.length) {
+                  el = Array.from(document.querySelectorAll("select")).find((select) => fbChooseOption(select, needles));
+                }
+                if (!el || el.tagName !== "SELECT") return null;
+                const form = el.form;
+                const action = form ? (form.getAttribute("action") || "") : "";
+                return {
+                  cascade: fbIsCascade(el),
+                  action: action
+                };
+                }""",
+                [identity, name, list(needles or [])],
+            )
+        except Exception:
+            return False
+        if not isinstance(probe, dict) or not probe.get("cascade"):
+            return False
+        page_url = ""
+        try:
+            page_url = page.url or ""
+        except Exception:
+            page_url = ""
+        action = str(probe.get("action") or "")
+        target = urljoin(page_url, action) if action else page_url
+        if _HANDOFF_FORBIDDEN_ENDPOINT.search(_endpoint(target)):
+            return False
+        path = urlsplit(target).path or urlsplit(page_url).path
+        if not path:
+            return False
+        self._network_permit = new_network_permit(
+            page_url or target, post_path=path, document_path=path,
+        )
+        return True
+
+    def _select_shows_saved(self, page, identity, name, needles):
+        """True when this select already shows one saved option."""
+        if page is None:
+            return False
+        try:
+            return bool(page.evaluate(
+                "(args) => {\n" + _SELECT_HELPERS_JS + """
+                const id = args[0], name = args[1], needles = args[2] || [];
+                let el = id ? document.getElementById(id) : null;
+                if (!el && name) {
+                  const safe = String(name).replace(/\\\\/g, "\\\\\\\\").replace(/"/g, '\\\\"');
+                  el = document.querySelector('select[name="' + safe + '"]');
+                }
+                if (!el || el.tagName !== "SELECT" || el.selectedIndex < 0) return false;
+                const option = el.options[el.selectedIndex];
+                if (!option || fbPlaceholder(option.text)) return false;
+                const text = fbFold(option.text);
+                return needles.some((needle) => {
+                  const want = fbFold(needle);
+                  return Boolean(want) && (text === want || text.includes(want));
+                });
+                }""",
+                [identity, name, list(needles or [])],
+            ))
+        except Exception:
+            return False
+
     def _commit_select(self, page, wanted_values, navigate=False):
         """Choose a saved option and run the page's own change handler."""
         needles = []
@@ -1857,34 +2061,13 @@ class BrowserSession:
         except Exception:
             return ""
         before = page.url or ""
-        script = """(needles) => {
-            const fold = (value) => String(value || "").replace(/\\s+/g, " ").trim().toLowerCase();
-            const selectedText = (select) => {
-                const option = select.options[select.selectedIndex];
-                return fold(option && option.text);
-            };
-            for (const needle of needles) {
-                const want = fold(needle);
-                if (!want || want.startsWith("--")) continue;
-                for (const select of document.querySelectorAll("select")) {
-                    const option = Array.from(select.options).find((item) => {
-                        const text = fold(item.text);
-                        return text === want || text.includes(want);
-                    });
-                    if (!option || fold(option.text).startsWith("--")) continue;
-                    if (selectedText(select) === fold(option.text)) return "already";
-                    select.value = option.value;
-                    if (typeof select.onchange === "function") {
-                        select.onchange();
-                    } else {
-                        select.dispatchEvent(new Event("input", { bubbles: true }));
-                        select.dispatchEvent(new Event("change", { bubbles: true }));
-                        if (window.jQuery) {
-                            try { window.jQuery(select).trigger("change"); } catch (error) {}
-                        }
-                    }
-                    return "set";
-                }
+        self._prepare_cascade_permit(page, needles=needles)
+        script = "(needles) => {\n" + _SELECT_HELPERS_JS + """
+            for (const select of document.querySelectorAll("select")) {
+                if (!select.getClientRects().length) continue;
+                const option = fbChooseOption(select, needles);
+                if (!option) continue;
+                return fbApplySelect(select, option);
             }
             return "";
         }"""
@@ -4778,45 +4961,34 @@ class BrowserSession:
         allowed, _reason, _ = self._gateway_authorize(page, "select", target, info)
         if not allowed:
             return False
+        armed = self._prepare_cascade_permit(page, identity, name, needles)
         try:
             result = page.evaluate(
-                """([id, name, needles]) => {
-                    const fold = (v) => String(v || "").replace(/\\s+/g, " ").trim().toLowerCase();
+                "(args) => {\n" + _SELECT_HELPERS_JS + """
+                    const id = args[0], name = args[1], needles = args[2] || [];
                     let el = id ? document.getElementById(id) : null;
                     if (!el && name) {
                       const safe = String(name).replace(/\\\\/g, "\\\\\\\\").replace(/"/g, '\\\\"');
                       el = document.querySelector('select[name="' + safe + '"]');
                     }
                     if (!el || el.tagName !== "SELECT") return "";
-                    for (const needle of needles) {
-                      const want = fold(needle);
-                      if (!want || want.startsWith("--")) continue;
-                      const option = Array.from(el.options).find((item) => {
-                        const text = fold(item.text);
-                        return text === want || text.includes(want) || fold(item.value) === want;
-                      });
-                      if (!option || fold(option.text).startsWith("--")) continue;
-                      const cur = el.options[el.selectedIndex];
-                      if (cur && fold(cur.text) === fold(option.text)) return "already";
-                      el.value = option.value;
-                      if (typeof el.onchange === "function") {
-                        el.onchange();
-                      } else {
-                        el.dispatchEvent(new Event("input", { bubbles: true }));
-                        el.dispatchEvent(new Event("change", { bubbles: true }));
-                        if (window.jQuery) {
-                          try { window.jQuery(el).trigger("change"); } catch (error) {}
-                        }
-                      }
-                      return "set";
-                    }
-                    return "";
+                    const option = fbChooseOption(el, needles);
+                    if (!option) return "";
+                    return fbApplySelect(el, option);
                 }""",
                 [identity, name, needles],
             )
         except Exception:
+            result = ""
+            armed = True
+        if result in {"set", "already"}:
+            if armed:
+                self._wait_page(self._live_page() or page)
+            return True
+        if not armed:
             return False
-        return result in {"set", "already"}
+        self._wait_page(self._live_page() or page)
+        return self._select_shows_saved(self._live_page() or page, identity, name, needles)
 
     @staticmethod
     def _blob_rejects_profile_key(blob, profile_key):
@@ -5484,6 +5656,9 @@ class BrowserSession:
         dob = str(profile.get("dob") or "").strip()
         gender = str(profile.get("gender") or "").strip()
 
+        def current_page():
+            return self._live_page() or page
+
         def write_id(element_id, value, key):
             if not element_id or not value:
                 return False
@@ -5491,7 +5666,10 @@ class BrowserSession:
             ok, _ = accept_fill_value(key, value, info)
             if not ok:
                 return False
-            return self._write_control_value(page, info, value, profile_key=key)
+            wrote = self._write_control_value(current_page(), info, value, profile_key=key)
+            if wrote:
+                self._mark_satisfied(element_id)
+            return wrote
 
         def select_id(element_id, value, key=""):
             if not element_id or not value:
@@ -5501,13 +5679,29 @@ class BrowserSession:
                 ok, _ = accept_fill_value(key, value, info)
                 if not ok:
                     return False
-            return self._select_by_identity(page, info, value)
+            chose = self._select_by_identity(current_page(), info, value)
+            if chose:
+                self._mark_satisfied(element_id)
+            return chose
 
         def has_id(element_id):
             try:
-                return bool(page.evaluate("(id) => Boolean(document.getElementById(id))", element_id))
+                return bool(current_page().evaluate("(id) => Boolean(document.getElementById(id))", element_id))
             except Exception:
                 return False
+
+        # State and district first. Their onchange posts the whole form, so
+        # text typed earlier would be wiped by the reload.
+        for state_id in ("licenceFromState", "permState", "presState"):
+            if state and select_id(state_id, state, "state"):
+                applied = True
+        for dist_id in ("presDistrict", "permDistrict"):
+            if district and select_id(dist_id, district, "district"):
+                applied = True
+        if district:
+            for sub_id in ("presSubDistrict", "permSubDistrict"):
+                if select_id(sub_id, district, "district"):
+                    applied = True
 
         # Clear contaminated header/address pins that hold letters (e.g. surname).
         for pin_id in ("pincode", "pinCode", "presPinCode", "permPinCode", "applPinCode"):
@@ -5575,10 +5769,9 @@ class BrowserSession:
             ):
                 if piece and " " not in piece and write_id(rid, piece, "father_name"):
                     applied = True
-            # Full Name as per Records must be father when Relation=Father —
-            # never leave applicant name in swdmName.
-            split_father_controls = any(has_id(item) for item in ("swdfName", "swdlName", "swdmMname", "swdMfName", "swdMlName"))
-            if not split_father_controls and write_id("swdmName", father, "father_name"):
+            # Full Name as per Records is the father's full name, even when
+            # the first/last boxes are also on the page.
+            if write_id("swdmName", father, "father_name"):
                 applied = True
         elif father and father.casefold() == applicant.casefold():
             # Unverified identical strings — leave relation name boxes alone.
@@ -5586,28 +5779,15 @@ class BrowserSession:
 
         if mobile and len(mobile) >= 10:
             for mid in (
-                "mobileNumber", "applMobileNo", "mobileNo", "altMobileNumber",
+                "mobileNumber", "mobile", "applMobileNo", "mobileNo", "altMobileNumber",
                 "cmobile", "emgmobile", "emergencyMobile", "applMobNo",
             ):
                 if write_id(mid, mobile, "mobile"):
                     applied = True
-
-        # State → District dependency. Never fill RTO/qualification here.
-        for state_id in ("licenceFromState", "permState", "presState"):
-            if state and select_id(state_id, state, "state"):
-                applied = True
-        try:
-            page.wait_for_timeout(700)
-        except Exception:
-            pass
-        for dist_id in ("presDistrict", "permDistrict"):
-            if district and select_id(dist_id, district, "district"):
-                applied = True
-        # Sub-district / village: only when an option text clearly matches
-        # a saved district/address token — otherwise leave Select.
-        if district:
-            for sub_id in ("presSubDistrict", "permSubDistrict"):
-                if select_id(sub_id, district, "district"):
+        email = str(profile.get("email") or "").strip()
+        if "@" in email and "." in email.split("@")[-1]:
+            for eid in ("email", "emailId", "applEmail", "contactEmail", "presEmail"):
+                if write_id(eid, email, "email"):
                     applied = True
 
         pin_digits = re.sub(r"\D", "", pin)
@@ -5640,14 +5820,16 @@ class BrowserSession:
         if qual:
             for qid in ("eduQual", "qualification"):
                 if self._select_by_identity(
-                    page,
+                    current_page(),
                     {"id": qid, "name": qid, "kind": "select", "type": "select"},
                     qual,
                 ):
                     applied = True
+                    self._mark_satisfied(qid)
         # RTO only when exactly one office name contains the saved district.
-        if district and self._select_unique_option_containing(page, "licenceFromRTO", district):
+        if district and self._select_unique_option_containing(current_page(), "licenceFromRTO", district):
             applied = True
+            self._mark_satisfied("licenceFromRTO")
 
         if dob:
             dob_text = format_dob(dob, {"id": "dateOfBirth", "type": "text"})
@@ -5665,8 +5847,9 @@ class BrowserSession:
             years = age_years(dob)
             if years and write_id("age", years, "dob"):
                 applied = True
-        if gender and self._check_gender_radio(page, gender, {"id": "gender1", "name": "gender"}):
+        if gender and self._check_gender_radio(current_page(), gender, {"id": "gender1", "name": "gender"}):
             applied = True
+            self._mark_satisfied("gender1")
         # Never invent identification marks / blood group / qualification / RTO.
         return applied
 
