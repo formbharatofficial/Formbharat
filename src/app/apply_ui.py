@@ -1829,18 +1829,11 @@ def register_apply_routes(app):
                 )
                 continue_existing = True
             else:
-                try:
-                    start_nonce = claim_agent_start(
-                        application_id, slot, vacancy_id=vacancy_id,
-                    ).get("start_nonce")
-                except FillFeeError as exc:
-                    if "already started" not in str(exc).lower():
-                        raise
-                    # Same started application, lost browser: reopen without a new fee.
-                    claim_agent_start(
-                        application_id, slot, vacancy_id=vacancy_id, continue_existing=True,
-                    )
-                    continue_existing = True
+                # A second plain POST must not start the agent again.
+                # Resume and Again already pass continue_existing above.
+                start_nonce = claim_agent_start(
+                    application_id, slot, vacancy_id=vacancy_id,
+                ).get("start_nonce")
             result = _site_fill(
                 slot,
                 page_url,
@@ -1911,18 +1904,11 @@ def register_apply_routes(app):
                 )
                 continue_existing = True
             else:
-                try:
-                    start_nonce = claim_agent_start(
-                        application_id, slot, form_key=form_key,
-                    ).get("start_nonce")
-                except FillFeeError as exc:
-                    if "already started" not in str(exc).lower():
-                        raise
-                    # Same started application, lost browser: reopen without a new fee.
-                    claim_agent_start(
-                        application_id, slot, form_key=form_key, continue_existing=True,
-                    )
-                    continue_existing = True
+                # A second plain POST must not start the agent again.
+                # Resume and Again already pass continue_existing above.
+                start_nonce = claim_agent_start(
+                    application_id, slot, form_key=form_key,
+                ).get("start_nonce")
             result = _site_fill(
                 slot,
                 form["url"],

@@ -5151,8 +5151,16 @@ class BrowserSession:
             key = str(decision.get("profile_key") or "").strip()
             if not key or decision.get("ambiguous"):
                 continue
-            if key in {"otp", "captcha", "password", "payment", "contact_preference"}:
+            if key in {"otp", "captcha", "password", "payment"}:
                 continue
+            # Preference radios are filled only when the saved choice matches
+            # this option. Text boxes never receive the word Email/Phone.
+            if key == "contact_preference":
+                choice_type = str(box.get("type") or "").lower()
+                if choice_type not in {"radio", "checkbox"}:
+                    continue
+                if "not chosen" in str(decision.get("reason") or ""):
+                    continue
             if documents and _document_disagreement(key, profile, documents):
                 continue
             control = dict(by_id.get(str(box.get("id") or "")) or {})
