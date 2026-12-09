@@ -5,6 +5,7 @@ import re
 import secrets
 import tempfile
 import threading
+import time
 from pathlib import Path
 from urllib.parse import urljoin, urlsplit
 
@@ -13,6 +14,7 @@ from app.safety_controller import (
     PROTECTED_CONTEXT_PATTERN,
     ActionGateway,
     _plain_path,
+    append_auto_resume_log,
     append_safety_pause_diagnostic,
     build_safety_pause_record,
     handoff_reason,
@@ -71,10 +73,52 @@ class BrowserCaller:
         self._queue = queue.Queue()
         self._thread = None
         self._lock = threading.Lock()
+        self._pumps = []
+        self._pump_lock = threading.Lock()
+
+    def register_idle_pump(self, pump):
+        """Watch one live page while this thread is between calls.
+
+        Only the Playwright-owning thread may register. A session opened on
+        a test thread stays out of this loop so two threads never share it.
+        """
+        if self._thread is None or threading.current_thread() is not self._thread:
+            return False
+        with self._pump_lock:
+            if pump not in self._pumps:
+                self._pumps.append(pump)
+        return True
+
+    def unregister_idle_pump(self, pump):
+        if pump is None:
+            return
+        with self._pump_lock:
+            self._pumps = [item for item in self._pumps if item is not pump]
+
+    def _run_idle_pumps(self):
+        with self._pump_lock:
+            pumps = list(self._pumps)
+        for pump in pumps:
+            try:
+                pump()
+            except Exception:
+                continue
 
     def _loop(self):
+        # Playwright route handlers run only while this thread is inside a
+        # Playwright call. queue.get() with no timeout left Generate OTP and
+        # every other request pending for the whole handoff. While a page is
+        # open, wake often and pump. A request that was already stuck is
+        # released on the next pump by the same guard (continue or abort).
         while True:
-            func, args, kwargs, box = self._queue.get()
+            with self._pump_lock:
+                has_pumps = bool(self._pumps)
+            try:
+                item = self._queue.get(timeout=0.05 if has_pumps else 0.5)
+            except queue.Empty:
+                self._run_idle_pumps()
+                continue
+            func, args, kwargs, box = item
             try:
                 box["result"] = func(*args, **kwargs)
             except BaseException as exc:
@@ -287,6 +331,20 @@ class BrowserSession:
         self._opening = False
         self._opening_used = False
         self._context = None
+        self._idle_pump_cb = None
+        self._auto_resume_fires = 0
+        self._auto_resume_consumed = False
+        self._auto_saw_protected = False
+        self._auto_resume_running = False
+        self._auto_resume_pending_reset = False
+        self._auto_watch_at = 0.0
+        self._auto_logged_hold = False
+        self._auto_stop_logged = False
+        self._resume_profile = None
+        self._resume_learner_choice = None
+        self._resume_profile_id = None
+        self._resume_board_context = None
+        self._resume_registration_identity = None
         self._satisfied = []
         self._skipped = []
         self._registration_done = set()
@@ -327,6 +385,9 @@ class BrowserSession:
             return False
 
     def _drop_browser(self):
+        browser_calls.unregister_idle_pump(getattr(self, "_idle_pump_cb", None))
+        self._idle_pump_cb = None
+        self._log_auto_stop_once()
         browser = self._browser
         playwright = self._playwright
         self._browser = None
@@ -531,6 +592,155 @@ class BrowserSession:
                 };
             })();
         """ % secret)
+        self._arm_idle_watch()
+
+    def _arm_idle_watch(self):
+        """Keep route handlers and the handoff watcher alive between clicks."""
+        browser_calls.unregister_idle_pump(getattr(self, "_idle_pump_cb", None))
+
+        def pump():
+            self._idle_pump()
+
+        self._idle_pump_cb = pump
+        self._auto_stop_logged = False
+        browser_calls.register_idle_pump(pump)
+
+    def _log_auto_stop_once(self):
+        if getattr(self, "_auto_stop_logged", False):
+            return
+        if not getattr(self, "_handoff_required", False) and not getattr(self, "_auto_saw_protected", False):
+            return
+        self._auto_stop_logged = True
+        self._log_auto_resume("stopped")
+
+    def _idle_pump(self):
+        """Pump Playwright, then look at the page. Never types or clicks here."""
+        callback = getattr(self, "_idle_pump_cb", None)
+        if not self._browser_alive():
+            browser_calls.unregister_idle_pump(callback)
+            self._log_auto_stop_once()
+            return
+        page = self._page
+        if page is None:
+            return
+        try:
+            # Short wait so timers and route handlers run. Does not focus a field.
+            page.wait_for_timeout(30)
+        except Exception:
+            if not self._browser_alive():
+                browser_calls.unregister_idle_pump(callback)
+                self._log_auto_stop_once()
+            return
+        try:
+            self._watch_handoff()
+        except Exception:
+            return
+
+    def _protected_step_active(self, page):
+        """True while a visible OTP/CAPTCHA step still belongs to the person.
+
+        A hidden copy of those fields does not count. This check does not
+        click, type, or change the page.
+        """
+        if page is None:
+            return False
+        if self._visible_generate_otp(page):
+            return True
+        if self._page_looks_like_otp_challenge(page):
+            return True
+        evidence = self._page_evidence(page)
+        if evidence.get("has_unfilled_otp") or evidence.get("has_unfilled_captcha"):
+            return True
+        if evidence.get("has_otp_control") or evidence.get("has_captcha_control"):
+            return True
+        from app.safety_controller import _page_is_clear
+
+        clear, _reason = _page_is_clear(evidence)
+        return not clear
+
+    def _log_auto_resume(self, decision):
+        if decision == "still_protected":
+            if getattr(self, "_auto_logged_hold", False):
+                return
+            self._auto_logged_hold = True
+        elif decision != "stopped":
+            self._auto_logged_hold = False
+        url = ""
+        try:
+            page = self._page
+            url = (page.url if page is not None else "") or ""
+        except Exception:
+            url = str(getattr(self, "url", "") or "")
+        append_auto_resume_log(decision, url)
+
+    def _watch_handoff(self):
+        """After the human step is gone, take the same path as Resume."""
+        if not self._handoff_required:
+            return
+        if getattr(self, "_auto_resume_running", False):
+            return
+        now = time.monotonic()
+        if now - float(getattr(self, "_auto_watch_at", 0) or 0) < 1.0:
+            return
+        self._auto_watch_at = now
+        page = self._live_page()
+        if page is None:
+            return
+        try:
+            protected = self._protected_step_active(page)
+        except Exception:
+            return
+        if protected:
+            self._auto_saw_protected = True
+            self._log_auto_resume("still_protected")
+            return
+        if not getattr(self, "_auto_saw_protected", False):
+            return
+        if getattr(self, "_auto_resume_consumed", False):
+            return
+        self._auto_resume_consumed = True
+        self._auto_resume_fires = int(getattr(self, "_auto_resume_fires", 0) or 0) + 1
+        self._log_auto_resume("resume")
+        self._auto_resume_running = True
+        outcome = {"resumed": False}
+        try:
+            outcome = self._continue_after_human_step()
+        except Exception:
+            outcome = {"resumed": False}
+        finally:
+            self._auto_resume_running = False
+            if getattr(self, "_auto_resume_pending_reset", False):
+                self._auto_resume_pending_reset = False
+                self._auto_resume_consumed = False
+                self._auto_saw_protected = False
+        if isinstance(outcome, dict) and outcome.get("resumed"):
+            self._log_auto_resume("resumed")
+        else:
+            self._log_auto_resume("resume_declined")
+
+    def _continue_after_human_step(self):
+        """Same gate as the Resume button, then the fill already in progress.
+
+        Does not call claim_agent_start (that needs the logged-in request and
+        must not open a second fee). resume_when_clear / resume(app_confirmed)
+        is the button's gate. apply_ai_guide is the fill that follows it.
+        """
+        if self.resume_when_clear():
+            status = {"resumed": True, "reason": "ready"}
+        else:
+            status = self.resume(app_confirmed=True)
+        if not isinstance(status, dict) or not status.get("resumed"):
+            return status if isinstance(status, dict) else {"resumed": False}
+        profile = getattr(self, "_resume_profile", None)
+        if isinstance(profile, dict):
+            self.apply_ai_guide(
+                profile,
+                getattr(self, "_resume_learner_choice", None),
+                profile_id=getattr(self, "_resume_profile_id", None),
+                board_context=getattr(self, "_resume_board_context", None),
+                registration_identity=getattr(self, "_resume_registration_identity", None),
+            )
+        return {"resumed": True}
 
     def _guard_network_request(self, route):
         """Enforce a browser-network method boundary below page JavaScript."""
@@ -1103,6 +1313,14 @@ class BrowserSession:
         self._handoff_required = True
         self._pause_reason = str(reason or "")
         self._network_permit = None
+        # A new human step may auto-resume once, after it is actually finished.
+        # Do not reset mid-resume; the watcher applies that when the call ends.
+        if getattr(self, "_auto_resume_running", False):
+            self._auto_resume_pending_reset = True
+        else:
+            self._auto_resume_consumed = False
+            self._auto_saw_protected = False
+            self._auto_logged_hold = False
         try:
             self._handoff_origin = _origin(getattr(page, "url", "") or "")
         except Exception:
@@ -3952,6 +4170,12 @@ class BrowserSession:
         """
         from app.gemini_operator import next_action
 
+        if isinstance(profile, dict):
+            self._resume_profile = profile
+        self._resume_learner_choice = learner_choice
+        self._resume_profile_id = profile_id
+        self._resume_board_context = board_context
+        self._resume_registration_identity = registration_identity
         page = self._live_page()
         if page is None:
             raise RuntimeError("no local page is open")

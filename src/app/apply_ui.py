@@ -917,6 +917,20 @@ def _challenge_hold(result):
     return any(token in blob for token in ("otp", "captcha"))
 
 
+def _shown_page_url(result, fallback):
+    """Prefer the open page over the official start URL.
+
+    The start URL stays stateSelection.do for the whole licence flow, so the
+    status page was still showing that address after Edge had moved on.
+    """
+    live = ""
+    if isinstance(result, dict):
+        live = str(result.get("live_url") or "")
+    if live.startswith("http://") or live.startswith("https://"):
+        return live
+    return fallback
+
+
 def _fill_page(result, page_url, again_url, application_id="", service=""):
     review = result.get("review") if isinstance(result, dict) else {}
     proposed = review.get("proposed") if isinstance(review, dict) else []
@@ -1954,7 +1968,7 @@ def register_apply_routes(app):
             ), 409
         return _fill_page(
             result,
-            page_url,
+            _shown_page_url(result, page_url),
             url_for("apply_fill", vacancy_id=vacancy_id),
             application_id=application_id,
         )
@@ -2030,7 +2044,7 @@ def register_apply_routes(app):
             ), 409
         return _fill_page(
             result,
-            form["url"],
+            _shown_page_url(result, form["url"]),
             url_for("other_fill_site", form_key=form_key),
             application_id=application_id,
             service=service,

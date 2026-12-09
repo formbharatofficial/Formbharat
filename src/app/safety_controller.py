@@ -672,6 +672,25 @@ def browser_error_log_path():
     return folder / "browser_errors.log"
 
 
+def append_auto_resume_log(decision, page_url=""):
+    """Record one idle-handoff decision. Never writes OTP values or cookies."""
+    try:
+        url_text = sanitize_diagnostic_url(page_url)
+        if _DIAG_PRIVACY.search(url_text):
+            url_text = "[redacted]"
+        record = {
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "auto_resume_decision": str(decision or "")[:40],
+            "page_url": url_text,
+        }
+        path = diagnostics_dir() / "auto_resume.jsonl"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(record, ensure_ascii=True) + "\n")
+    except Exception:
+        return
+
+
 def append_browser_error_log(stage, url, error, *, blocked=False, submission_blocked=False):
     """Append one browser failure. Never raise, and never write cookie or OTP text."""
     try:

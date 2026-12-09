@@ -282,6 +282,22 @@ def _board_context_for_vacancy(vacancy_id):
     return trusted_board_context(vacancy=vacancy)
 
 
+def _remember_live_url(browser, result):
+    """Store the page Edge is actually on, not the URL we first opened."""
+    if not isinstance(result, dict):
+        return
+    live = ""
+    try:
+        page = browser._live_page() if callable(getattr(browser, "_live_page", None)) else None
+        live = (page.url if page is not None else "") or ""
+    except Exception:
+        live = ""
+    if not (str(live).startswith("http://") or str(live).startswith("https://")):
+        live = str(getattr(browser, "url", "") or "")
+    if str(live).startswith("http://") or str(live).startswith("https://"):
+        result["live_url"] = live
+
+
 def assist_verified_profile(
     browser,
     url,
@@ -495,6 +511,7 @@ def assist_verified_profile(
     result["profile_id"] = selected
     result["verified_profile"] = stored is not None
     result["submitted"] = False
+    _remember_live_url(browser, result)
     return result
 
 
