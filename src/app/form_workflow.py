@@ -149,13 +149,35 @@ def _ai_field_hint(session, field):
     return ""
 
 
+def _protected_hit(field):
+    """Which attribute made a field protected. Empty when the field is ordinary.
+
+    The result names the attribute and the matched word. It never includes
+    the field's value.
+    """
+    if not isinstance(field, dict):
+        return ""
+    if str(field.get("type") or "").lower() == "password":
+        return "type:password"
+    if _registration_number_field(_text(field)):
+        return ""
+    for word in _PROTECTED_WORDS:
+        for key in ("label", "placeholder", "aria_label", "id", "name", "group", "legend"):
+            if word in str(field.get(key) or "").lower():
+                return f"{key}:{word}"
+    return ""
+
+
+def _field_trigger(field, hit):
+    ident = " ".join(str((field or {}).get("id") or (field or {}).get("name") or "").split())[:40]
+    label = " ".join(str(
+        (field or {}).get("label") or (field or {}).get("placeholder") or ""
+    ).split())[:40]
+    return f"{hit} id={ident} label={label}"
+
+
 def _protected(field):
-    if str((field or {}).get("type") or "").lower() == "password":
-        return True
-    text = _text(field)
-    if _registration_number_field(text):
-        return False
-    return any(word in text for word in _PROTECTED_WORDS)
+    return bool(_protected_hit(field))
 
 
 def _registration_number_field(text):
@@ -702,6 +724,7 @@ def plan_page(observation, profile=None, documents=None, session=None, proposer=
     completed = []
     proposals = []
     protected = False
+    protected_hits = []
     dynamic = False
     facts = {}
     for field in page.get("fields") or []:
@@ -721,11 +744,11 @@ def plan_page(observation, profile=None, documents=None, session=None, proposer=
             understood["decides"] = True
             understood["ambiguous"] = False
             box["resolved_choice"] = clerk["value"]
-        if _protected(box) or (
-            evidence.get("read") is True and (evidence.get("protected") or evidence.get("sensitive_inputs"))
-            and _protected(box)
-        ):
+        hit = _protected_hit(box)
+        if hit:
             protected = True
+            if len(protected_hits) < 3:
+                protected_hits.append(_field_trigger(box, hit))
             continue
         reading = None
         if not understood.get("decides"):
@@ -769,6 +792,8 @@ def plan_page(observation, profile=None, documents=None, session=None, proposer=
                 continue
         elif asked and asked.get("kind") == "protected":
             protected = True
+            if len(protected_hits) < 3:
+                protected_hits.append(_field_trigger(box, _protected_hit(box) or "protected"))
             continue
         else:
             fill = _fill_from(box, understood, profile, store, url)
@@ -878,6 +903,8 @@ def plan_page(observation, profile=None, documents=None, session=None, proposer=
     elif protected or not page_clear:
         stop = "protected"
         reason = clear_reason if not page_clear else "the page needs the user before automation can continue"
+        if not page_clear:
+            protected_hits.insert(0, "page_is_clear:" + str(clear_reason or ""))
     elif questions:
         stop = "need_answer"
         reason = "a required answer is missing"
@@ -911,6 +938,7 @@ def plan_page(observation, profile=None, documents=None, session=None, proposer=
         "reobserve": reobserve,
         "stop": stop,
         "reason": reason,
+        "protected_trigger": "; ".join(protected_hits)[:300] if stop == "protected" else "",
         "proposals": proposals,
         "board_context": context,
     }

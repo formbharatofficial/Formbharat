@@ -192,6 +192,186 @@ def test_auto_resume_fires_once_after_otp_step_is_left(tmp_path, monkeypatch):
         server.shutdown()
 
 
+_LICENCE_PAGE = """<!doctype html><html><body>
+<h1>Licence type</h1>
+<form id="choice" method="post" action="/next">
+  <label>Category
+    <select name="category"><option value="General" selected>General</option></select>
+  </label>
+  <label><input type="radio" name="holds" value="no" checked>
+    does not hold any licence</label>
+  <input id="go" type="submit" value="Submit">
+</form>
+<p id="status">choice</p>
+<script>
+  window.__submits = 0;
+  document.getElementById("go").addEventListener("click", () => { window.__submits += 1; });
+</script>
+</body></html>"""
+
+_NEXT_PAGE = """<!doctype html><html><body>
+<h1>Application</h1>
+<label>Name <input id="fname" name="fname"></label>
+<p id="status">application</p>
+</body></html>"""
+
+
+def _serve_choice():
+    class Handler(_QuietHandler):
+        def do_GET(self):
+            self.server.hits.append((self.command, self.path.split("?", 1)[0]))
+            path = self.path.split("?", 1)[0]
+            if path in {"/", "/form"}:
+                body = _LICENCE_PAGE.encode("utf-8")
+            else:
+                body = b"ok"
+            self._reply(body)
+
+        def do_POST(self):
+            self.server.hits.append((self.command, self.path.split("?", 1)[0]))
+            body = _NEXT_PAGE.encode("utf-8") if self.path.split("?", 1)[0] == "/next" else b"ok"
+            self._reply(body)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server.hits = []
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server
+
+
+def _guard_rows(path):
+    if not path.exists():
+        return []
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+
+def test_guard_log_records_fetch_continue_and_payment_abort(tmp_path, monkeypatch):
+    monkeypatch.setenv("FORMBHARAT_DIAGNOSTICS_DIR", str(tmp_path))
+    server = _serve()
+    port = server.server_address[1]
+    browser = _open_paused(f"http://127.0.0.1:{port}/form")
+    try:
+        time.sleep(2.0)
+        rows = _guard_rows(tmp_path / "network_guard.jsonl")
+        text = (tmp_path / "network_guard.jsonl").read_text(encoding="utf-8").lower()
+        assert "cookie" not in text
+        ping = [row for row in rows if str(row.get("url") or "").endswith("/ping")]
+        pay = [row for row in rows if str(row.get("url") or "").endswith("/payment/pay")]
+        assert ping and ping[0]["outcome"] == "continue" and ping[0]["method"] == "GET"
+        assert pay and pay[0]["outcome"] == "abort" and pay[0]["method"] == "POST"
+    finally:
+        browser_calls.call(browser.close)
+        server.shutdown()
+
+
+def test_idle_form_post_navigates_and_resumes_after_a_clear_pause(tmp_path, monkeypatch):
+    monkeypatch.setenv("FORMBHARAT_DIAGNOSTICS_DIR", str(tmp_path))
+    server = _serve_choice()
+    port = server.server_address[1]
+    browser = _open_paused(
+        f"http://127.0.0.1:{port}/form",
+        profile={"name": "Shiv Kumar Singh"},
+    )
+
+    def retarget_reason():
+        browser._show_handoff(browser._page, "protected")
+
+    browser_calls.call(retarget_reason)
+    try:
+        time.sleep(1.6)
+
+        def before():
+            page = browser._page
+            return {
+                "url": page.url,
+                "fires": int(browser._auto_resume_fires or 0),
+                "clicks": int(page.evaluate("() => window.__submits || 0")),
+            }
+
+        state = browser_calls.call(before)
+        assert state["url"].endswith("/form")
+        assert state["fires"] == 0
+        assert state["clicks"] == 0
+        decisions = _decisions(tmp_path / "auto_resume.jsonl")
+        assert "still_on_pause" in decisions
+        assert "resume" not in decisions
+
+        def submit():
+            browser._page.evaluate(
+                "() => setTimeout(() => document.getElementById('choice').requestSubmit(), 200)"
+            )
+            browser._auto_watch_at = 0.0
+
+        browser_calls.call(submit)
+        time.sleep(1.6)
+        after = _snapshot(browser)
+        paths = [path for _method, path in server.hits]
+        assert "/next" in paths
+        assert after["fires"] == 1
+        assert after["status"] == "application"
+        assert _decisions(tmp_path / "auto_resume.jsonl").count("resume") == 1
+        posted = [
+            row for row in _guard_rows(tmp_path / "network_guard.jsonl")
+            if str(row.get("url") or "").endswith("/next") and row.get("method") == "POST"
+        ]
+        assert posted and posted[0]["outcome"] == "continue"
+        assert posted[0]["resource"] == "document"
+    finally:
+        browser_calls.call(browser.close)
+        server.shutdown()
+
+
+def test_help_chat_text_is_not_a_protected_pause():
+    from app.form_workflow import plan_page
+
+    help_only = plan_page(
+        {
+            "url": "http://127.0.0.1/newLL_displayNewLL.do",
+            "fields": [
+                {
+                    "id": "vaniBox",
+                    "name": "vaniBox",
+                    "type": "text",
+                    "label": "How may I help you",
+                    "placeholder": "HOW MAY I HELP",
+                },
+                {"id": "cat", "name": "category", "type": "select", "label": "Category"},
+            ],
+            "controls": [{"label": "Submit", "kind": "input", "type": "submit"}],
+            "evidence": {
+                "read": True,
+                "protected": False,
+                "sensitive_inputs": False,
+                "final": False,
+                "page_text": "Category General does not hold any licence",
+            },
+        },
+        {"name": "Shiv Kumar Singh"},
+    )
+    assert help_only["stop"] != "protected"
+    assert help_only.get("protected_trigger") == ""
+
+    paid = plan_page(
+        {
+            "url": "http://127.0.0.1/newLL_displayNewLL.do",
+            "fields": [
+                {"id": "fee", "name": "fee", "type": "text", "label": "Pay fee"},
+            ],
+            "controls": [],
+            "evidence": {
+                "read": True,
+                "protected": False,
+                "sensitive_inputs": False,
+                "final": False,
+                "page_text": "Category",
+            },
+        },
+        {"name": "Shiv Kumar Singh"},
+    )
+    assert paid["stop"] == "protected"
+    assert "label:pay fee" in paid["protected_trigger"]
+    assert "id=fee" in paid["protected_trigger"]
+
+
 def test_status_page_prefers_the_live_browser_url():
     from app.apply_ui import _shown_page_url
 

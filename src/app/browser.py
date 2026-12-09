@@ -15,6 +15,7 @@ from app.safety_controller import (
     ActionGateway,
     _plain_path,
     append_auto_resume_log,
+    append_network_guard_log,
     append_safety_pause_diagnostic,
     build_safety_pause_record,
     handoff_reason,
@@ -335,10 +336,13 @@ class BrowserSession:
         self._auto_resume_fires = 0
         self._auto_resume_consumed = False
         self._auto_saw_protected = False
+        self._auto_pause_url = ""
+        self._auto_pause_was_challenge = False
+        self._auto_tick_at = 0.0
         self._auto_resume_running = False
         self._auto_resume_pending_reset = False
         self._auto_watch_at = 0.0
-        self._auto_logged_hold = False
+        self._auto_logged_hold = ""
         self._auto_stop_logged = False
         self._resume_profile = None
         self._resume_learner_choice = None
@@ -375,12 +379,13 @@ class BrowserSession:
 
     def _browser_alive(self):
         try:
-            return (
-                self._browser is not None
-                and self._page is not None
-                and self._browser.is_connected()
-                and not self._page.is_closed()
-            )
+            if self._browser is None or not self._browser.is_connected():
+                return False
+            for context in self._browser.contexts:
+                for page in context.pages:
+                    if not page.is_closed():
+                        return True
+            return False
         except Exception:
             return False
 
@@ -620,16 +625,40 @@ class BrowserSession:
             browser_calls.unregister_idle_pump(callback)
             self._log_auto_stop_once()
             return
-        page = self._page
-        if page is None:
-            return
+        # Pump the page the person is on. A stored page that can no longer
+        # wait must not skip route handlers for the page that replaced it.
         try:
-            # Short wait so timers and route handlers run. Does not focus a field.
-            page.wait_for_timeout(30)
+            page = self._live_page()
         except Exception:
-            if not self._browser_alive():
-                browser_calls.unregister_idle_pump(callback)
-                self._log_auto_stop_once()
+            page = self._page
+        pumped = False
+        if page is not None:
+            try:
+                # Short wait so timers and route handlers run. Does not focus a field.
+                page.wait_for_timeout(30)
+                pumped = True
+            except Exception:
+                pumped = False
+        if not pumped:
+            try:
+                for context in list(self._browser.contexts):
+                    for other in list(context.pages):
+                        if other is page or other.is_closed():
+                            continue
+                        try:
+                            other.wait_for_timeout(30)
+                            self._page = other
+                            pumped = True
+                            break
+                        except Exception:
+                            continue
+                    if pumped:
+                        break
+            except Exception:
+                pass
+        if not self._browser_alive():
+            browser_calls.unregister_idle_pump(callback)
+            self._log_auto_stop_once()
             return
         try:
             self._watch_handoff()
@@ -659,12 +688,12 @@ class BrowserSession:
         return not clear
 
     def _log_auto_resume(self, decision):
-        if decision == "still_protected":
-            if getattr(self, "_auto_logged_hold", False):
+        if decision in {"still_protected", "still_on_pause"}:
+            if getattr(self, "_auto_logged_hold", "") == decision:
                 return
-            self._auto_logged_hold = True
+            self._auto_logged_hold = decision
         elif decision != "stopped":
-            self._auto_logged_hold = False
+            self._auto_logged_hold = ""
         url = ""
         try:
             page = self._page
@@ -672,6 +701,88 @@ class BrowserSession:
         except Exception:
             url = str(getattr(self, "url", "") or "")
         append_auto_resume_log(decision, url)
+
+    def _arm_auto_pause(self, page):
+        """A handoff is the pause. Remember whether it was a live challenge."""
+        self._auto_saw_protected = True
+        url = ""
+        try:
+            url = (page.url if page is not None else "") or ""
+        except Exception:
+            url = ""
+        self._auto_pause_url = url
+        try:
+            self._auto_pause_was_challenge = bool(page is not None and self._live_challenge(page))
+        except Exception:
+            self._auto_pause_was_challenge = False
+
+    def _live_challenge(self, page):
+        """True only for a visible OTP/CAPTCHA step, not a generic protected pause."""
+        if page is None:
+            return False
+        if self._visible_generate_otp(page):
+            return True
+        try:
+            evidence = self._page_evidence(page)
+        except Exception:
+            evidence = {}
+        if evidence.get("has_unfilled_otp") or evidence.get("has_unfilled_captcha"):
+            return True
+        if evidence.get("has_otp_control") or evidence.get("has_captcha_control"):
+            return True
+        try:
+            return bool(self._page_looks_like_otp_challenge(page))
+        except Exception:
+            return False
+
+    def _same_document(self, left, right):
+        left_parts = urlsplit(str(left or ""))
+        right_parts = urlsplit(str(right or ""))
+        return (
+            left_parts.scheme,
+            left_parts.netloc,
+            left_parts.path,
+        ) == (
+            right_parts.scheme,
+            right_parts.netloc,
+            right_parts.path,
+        )
+
+    def _pause_page_unchanged(self, page):
+        """True while a non-challenge pause is still the same document.
+
+        An OTP/CAPTCHA pause may finish without a new URL. Any other pause
+        waits until the person leaves that document, so a clear-looking
+        licence page is not filled again on the same screen.
+        """
+        if getattr(self, "_auto_pause_was_challenge", False):
+            return False
+        paused = str(getattr(self, "_auto_pause_url", "") or "")
+        if not paused or page is None:
+            return False
+        try:
+            current = page.url or ""
+        except Exception:
+            return False
+        return self._same_document(current, paused)
+
+    def _watch_tick(self, page, protected):
+        now = time.monotonic()
+        if now - float(getattr(self, "_auto_tick_at", 0) or 0) < 15.0:
+            return
+        self._auto_tick_at = now
+        url = ""
+        try:
+            url = (page.url if page is not None else "") or ""
+        except Exception:
+            url = ""
+        append_auto_resume_log(
+            "tick",
+            url,
+            protected=bool(protected),
+            saw_pause=bool(getattr(self, "_auto_saw_protected", False)),
+            pause_url=str(getattr(self, "_auto_pause_url", "") or ""),
+        )
 
     def _watch_handoff(self):
         """After the human step is gone, take the same path as Resume."""
@@ -689,12 +800,17 @@ class BrowserSession:
         try:
             protected = self._protected_step_active(page)
         except Exception:
+            self._log_auto_resume("watch_error")
             return
+        self._watch_tick(page, protected)
         if protected:
             self._auto_saw_protected = True
             self._log_auto_resume("still_protected")
             return
         if not getattr(self, "_auto_saw_protected", False):
+            return
+        if self._pause_page_unchanged(page):
+            self._log_auto_resume("still_on_pause")
             return
         if getattr(self, "_auto_resume_consumed", False):
             return
@@ -712,7 +828,6 @@ class BrowserSession:
             if getattr(self, "_auto_resume_pending_reset", False):
                 self._auto_resume_pending_reset = False
                 self._auto_resume_consumed = False
-                self._auto_saw_protected = False
         if isinstance(outcome, dict) and outcome.get("resumed"):
             self._log_auto_resume("resumed")
         else:
@@ -785,8 +900,12 @@ class BrowserSession:
                 self._pause_reason = self._pause_reason or "user_handoff_otp_or_captcha"
                 try:
                     route.continue_()
+                    outcome = "continue"
                 except Exception:
-                    pass
+                    outcome = "abort"
+                append_network_guard_log(
+                    request.method, resource_type, request.url, outcome, "allowed_human_cookie",
+                )
                 return
         allowed, reason = network_decision(
             request.method,
@@ -834,14 +953,22 @@ class BrowserSession:
                 route.abort("blockedbyclient")
             except Exception:
                 pass
+            append_network_guard_log(
+                request.method, resource_type, request.url, "abort", reason,
+            )
             return
+        outcome = "continue"
         try:
             route.continue_()
         except Exception:
+            outcome = "abort"
             try:
                 route.abort("blockedbyclient")
             except Exception:
                 pass
+        append_network_guard_log(
+            request.method, resource_type, request.url, outcome, reason,
+        )
 
     def _guard_web_socket(self, web_socket_route):
         self._network_blocked = True
@@ -1319,8 +1446,8 @@ class BrowserSession:
             self._auto_resume_pending_reset = True
         else:
             self._auto_resume_consumed = False
-            self._auto_saw_protected = False
-            self._auto_logged_hold = False
+            self._auto_logged_hold = ""
+        self._arm_auto_pause(page)
         try:
             self._handoff_origin = _origin(getattr(page, "url", "") or "")
         except Exception:
@@ -1341,6 +1468,10 @@ class BrowserSession:
                     page_title = page.title() if callable(getattr(page, "title", None)) else ""
                 except Exception:
                     page_title = ""
+            trigger = ""
+            plan = getattr(self, "_workflow_plan", None)
+            if isinstance(plan, dict):
+                trigger = str(plan.get("protected_trigger") or "")
             record = build_safety_pause_record(
                 pause_reason=reason,
                 page_url=page_url,
@@ -1349,6 +1480,7 @@ class BrowserSession:
                 target=target,
                 control=info,
                 decision="denied",
+                protected_trigger=trigger,
             )
             self._last_safety_pause = record
             append_safety_pause_diagnostic(record)

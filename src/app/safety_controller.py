@@ -672,7 +672,14 @@ def browser_error_log_path():
     return folder / "browser_errors.log"
 
 
-def append_auto_resume_log(decision, page_url=""):
+def _condition_text(value, limit=180):
+    """Keep a pause condition readable. Drop long digit runs, not the condition word."""
+    text = " ".join(str(value or "").split())
+    text = re.sub(r"\d{6,}", "#", text)
+    return text[:limit]
+
+
+def append_auto_resume_log(decision, page_url="", **extra):
     """Record one idle-handoff decision. Never writes OTP values or cookies."""
     try:
         url_text = sanitize_diagnostic_url(page_url)
@@ -683,12 +690,44 @@ def append_auto_resume_log(decision, page_url=""):
             "auto_resume_decision": str(decision or "")[:40],
             "page_url": url_text,
         }
-        path = diagnostics_dir() / "auto_resume.jsonl"
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with path.open("a", encoding="utf-8") as handle:
-            handle.write(json.dumps(record, ensure_ascii=True) + "\n")
+        for key in ("protected", "saw_pause", "pause_url"):
+            if key not in extra:
+                continue
+            value = extra.get(key)
+            if key == "pause_url":
+                record[key] = sanitize_diagnostic_url(value)
+            elif isinstance(value, bool):
+                record[key] = value
+            else:
+                record[key] = _condition_text(value, 80)
+        _append_diag_jsonl("auto_resume.jsonl", record)
     except Exception:
         return
+
+
+def append_network_guard_log(method, resource_type, url, outcome, reason):
+    """One guard decision. No cookies, bodies, or typed secrets."""
+    try:
+        url_text = sanitize_diagnostic_url(url)
+        url_text = re.sub(r"\d{6,}", "#", url_text)
+        record = {
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "method": str(method or "").upper()[:12],
+            "resource": str(resource_type or "").lower()[:24],
+            "outcome": "continue" if outcome == "continue" else "abort",
+            "reason": _condition_text(reason, 80),
+            "url": url_text[:300],
+        }
+        _append_diag_jsonl("network_guard.jsonl", record)
+    except Exception:
+        return
+
+
+def _append_diag_jsonl(name, record):
+    path = diagnostics_dir() / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(record, ensure_ascii=True) + "\n")
 
 
 def append_browser_error_log(stage, url, error, *, blocked=False, submission_blocked=False):
@@ -748,6 +787,7 @@ def build_safety_pause_record(
     target="",
     control=None,
     decision="denied",
+    protected_trigger="",
 ):
     """Build one redacted pause record. Never includes form field values."""
     info = control if isinstance(control, dict) else {}
@@ -769,6 +809,7 @@ def build_safety_pause_record(
         "pause_reason": sanitize_diagnostic_text(reason, 80),
         "safety_decision": str(decision or "denied")[:40],
         "handoff_message": sanitize_diagnostic_text(handoff_reason(reason), 240),
+        "protected_trigger": _condition_text(protected_trigger, 300),
     }
 
 
