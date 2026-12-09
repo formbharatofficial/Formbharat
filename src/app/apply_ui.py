@@ -770,6 +770,17 @@ def _form_page_url(vacancy):
     return ""
 
 
+def _browser_failure_text(error):
+    """Page text for a browser crash. The same detail is in diagnostics/browser_errors.log."""
+    detail = " ".join(str(error or "").split())[:300]
+    if not detail:
+        detail = type(error).__name__
+    return (
+        f"Edge बंद हो गया। {type(error).__name__}: {detail} "
+        "पूरी लाइन repo की diagnostics/browser_errors.log में है।"
+    )
+
+
 def _agent_session_running(slot):
     """True while this profile still has a live browser in this process."""
     try:
@@ -876,6 +887,9 @@ def _site_fill(
         if isinstance(error, ValueError):
             raise
         if "playwright" in type(error).__module__:
+            from app.safety_controller import append_browser_error_log
+
+            append_browser_error_log("assist", url, error)
             print(f"Form page failed: {type(error).__name__}: {error}", flush=True)
             sessions = current_app.extensions.get("local_browser_sessions") or {}
             browser = sessions.pop(slot, None)
@@ -884,7 +898,7 @@ def _site_fill(
                     browser.close()
                 except Exception:
                     pass
-            raise ValueError("यह पन्ना नहीं खुला") from error
+            raise ValueError(_browser_failure_text(error)) from error
         raise
 
 

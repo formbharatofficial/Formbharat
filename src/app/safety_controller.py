@@ -663,6 +663,34 @@ _DIAG_PRIVACY = re.compile(
 )
 
 
+def browser_error_log_path():
+    """Repo log for Edge launch/navigation failures. Not under LocalAppData."""
+    from app.runtime_config import REPO_ROOT
+
+    folder = REPO_ROOT / "diagnostics"
+    folder.mkdir(parents=True, exist_ok=True)
+    return folder / "browser_errors.log"
+
+
+def append_browser_error_log(stage, url, error, *, blocked=False, submission_blocked=False):
+    """Append one browser failure. Never raise, and never write cookie or OTP text."""
+    try:
+        message = " ".join(str(error or "").split())
+        if _DIAG_PRIVACY.search(message):
+            message = "[redacted]"
+        line = (
+            f"{datetime.now(timezone.utc).isoformat()} "
+            f"stage={stage} url={sanitize_diagnostic_url(url)} "
+            f"blocked={bool(blocked)} submission_blocked={bool(submission_blocked)} "
+            f"error={type(error).__name__}: {message[:500]}\n"
+        )
+        with browser_error_log_path().open("a", encoding="utf-8") as handle:
+            handle.write(line)
+    except Exception:
+        return
+    return browser_error_log_path()
+
+
 def diagnostics_dir():
     """Directory for local safety-pause JSONL. Override with FORMBHARAT_DIAGNOSTICS_DIR."""
     configured = os.environ.get("FORMBHARAT_DIAGNOSTICS_DIR", "").strip()

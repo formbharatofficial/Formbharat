@@ -1745,6 +1745,15 @@ class BrowserSession:
             except Exception as error:
                 if "playwright" not in type(error).__module__:
                     raise
+                from app.safety_controller import append_browser_error_log
+
+                append_browser_error_log(
+                    "goto",
+                    self.url,
+                    error,
+                    blocked=self._network_blocked,
+                    submission_blocked=self._submission_blocked,
+                )
                 last_error = error
                 self._drop_browser()
         raise last_error
