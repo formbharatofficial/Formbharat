@@ -449,6 +449,14 @@ def test_local_success_starts_the_agent_once(monkeypatch, tmp_path):
     first = client.post("/apply/1/fill", data={"csrf_token": token(), "application_id": application_id})
     second = client.post("/apply/1/fill", data={"csrf_token": token(), "application_id": application_id})
     assert first.status_code == 200
-    assert second.status_code == 400
-    assert starts == [application_id]
+    # No live Edge session: the same started application reopens. No new fee.
+    assert second.status_code == 200
+    assert starts == [application_id, application_id]
     assert fill_fee.get_application(int(application_id))["status"] == "started"
+    app.extensions.setdefault("local_browser_sessions", {})[1] = type(
+        "LiveBrowser", (), {"_browser_alive": lambda self: True}
+    )()
+    third = client.post("/apply/1/fill", data={"csrf_token": token(), "application_id": application_id})
+    assert third.status_code == 400
+    assert "already started" in third.get_data(as_text=True)
+    assert starts == [application_id, application_id]

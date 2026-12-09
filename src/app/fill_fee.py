@@ -887,6 +887,44 @@ def confirm_razorpay_payment(order_id, payment_id, signature, lookup=None):
     return get_fee(fee["id"])
 
 
+def latest_started_application(profile_id, form_key="", vacancy_id=None):
+    """The caller's newest started application for this form, if one exists."""
+    user_id = current_user_id()
+    if user_id is None:
+        return None
+    try:
+        profile_id = int(profile_id)
+    except (TypeError, ValueError):
+        return None
+    form_key = str(form_key or "").strip().lower()
+    init_fill_fee_db()
+    connection = sqlite3.connect(_db_path())
+    try:
+        if form_key:
+            row = connection.execute(
+                """
+                SELECT id FROM fill_applications
+                WHERE user_id = ? AND profile_id = ? AND form_key = ? AND status = 'started'
+                ORDER BY id DESC LIMIT 1
+                """,
+                (user_id, profile_id, form_key),
+            ).fetchone()
+        else:
+            row = connection.execute(
+                """
+                SELECT id FROM fill_applications
+                WHERE user_id = ? AND profile_id = ? AND vacancy_id = ? AND status = 'started'
+                ORDER BY id DESC LIMIT 1
+                """,
+                (user_id, profile_id, int(vacancy_id or 0)),
+            ).fetchone()
+    finally:
+        connection.close()
+    if row is None:
+        return None
+    return get_application(row[0])
+
+
 def get_application(application_id):
     init_fill_fee_db()
     connection = sqlite3.connect(_db_path())

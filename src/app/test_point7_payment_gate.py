@@ -433,3 +433,151 @@ def test_both_fill_routes_block_until_one_verified_start(monkeypatch, tmp_path):
     )
     assert other.status_code == 400
     assert len(calls) == 2
+
+
+def test_form_bharo_reopens_started_licence_unless_edge_is_open(monkeypatch, tmp_path):
+    """A plain फॉर्म भरो continues the same started licence when Edge is gone."""
+    from app import apply_ui
+    from app.request_guard import install_request_guard
+
+    from app import profile
+
+    database = tmp_path / "licence-reopen.db"
+    monkeypatch.setattr(vacancy, "DB_PATH", database)
+    monkeypatch.setattr(profile, "DB_PATH", database)
+    monkeypatch.setattr(fill_fee, "_db_path", lambda: database)
+    monkeypatch.setenv("FORMBHARAT_RAZORPAY_KEY_SECRET", "super-secret")
+    vacancy.init_vacancy_db()
+    fill_fee.init_fill_fee_db()
+    calls = []
+
+    def fake_assist(payload, sessions, factory):
+        calls.append(dict(payload))
+        return {"review": {"proposed": []}, "attachments": [], "verified_profile": False}
+
+    monkeypatch.setattr(apply_ui, "_require_login", lambda: None)
+    monkeypatch.setattr(apply_ui, "_slot", lambda: 1)
+    monkeypatch.setattr(apply_ui, "get_profile", lambda slot: {})
+    monkeypatch.setattr(apply_ui, "_documents", lambda slot: [])
+    monkeypatch.setattr(apply_ui, "_service_checks", lambda *args, **kwargs: [{"ok": True}])
+    monkeypatch.setattr("app.rendered_assist.run_local_assist", fake_assist)
+    app = Flask(__name__)
+    app.secret_key = "licence-reopen"
+    install_request_guard(app)
+
+    @app.get("/account")
+    def account_page():
+        return "account"
+
+    @app.get("/profile")
+    def profile_page():
+        return "profile"
+
+    @app.get("/vacancies")
+    def vacancies_page():
+        return "vacancies"
+
+    @app.get("/other-forms")
+    def other_forms_page():
+        return "forms"
+
+    apply_ui.register_apply_routes(app)
+    client = app.test_client()
+    with client.session_transaction() as stored:
+        bind_test_session(stored, 1)
+        stored["learner_choices"] = {
+            "learner": {
+                "state": "Uttar Pradesh",
+                "district": "Fatehpur",
+                "vehicle": "mcwg",
+                "auth": "sarathi",
+            }
+        }
+    with app.test_request_context("/"):
+        bind_test_session(session, 1)
+        fee = create_fee(None, 1, "upi", form_key="licence")
+        remember_provider_order(fee["id"], "order_licence")
+        confirm_razorpay_payment(
+            "order_licence",
+            "pay_licence",
+            _sign("order_licence", "pay_licence"),
+            lookup=lambda _payment: _captured("order_licence", "pay_licence"),
+        )
+    application_id = fee["application_id"]
+
+    def post_fill(extra=None):
+        token = client.get("/api/csrf").get_json()["token"]
+        data = {
+            "csrf_token": token,
+            "application_id": str(application_id),
+            "service": "learner",
+        }
+        if extra:
+            data.update(extra)
+        return client.post("/other-fill/licence/fill", data=data)
+
+    unpaid = client.post(
+        "/other-fill/licence/fill",
+        data={
+            "csrf_token": client.get("/api/csrf").get_json()["token"],
+            "application_id": "999",
+            "service": "learner",
+        },
+    )
+    assert unpaid.status_code == 400
+    assert calls == []
+
+    pay_page = client.get("/other-fill/licence/pay?service=learner").get_data(as_text=True)
+    assert "फिर से भरो" not in pay_page
+    assert 'id="formbharat-start-fill"' in pay_page
+
+    first = post_fill()
+    assert first.status_code == 200
+    assert len(calls) == 1
+    assert calls[0].get("form_key") == "licence"
+    assert calls[0].get("start_nonce")
+    assert get_application(application_id)["status"] == "started"
+
+    pay_page = client.get("/other-fill/licence/pay?service=learner").get_data(as_text=True)
+    assert 'id="formbharat-again-fill"' in pay_page
+    assert "फिर से भरो" in pay_page
+    assert 'name="again" value="yes"' in pay_page
+    assert f'name="application_id" value="{application_id}"' in pay_page
+    connection = sqlite3.connect(database)
+    try:
+        fees_before = connection.execute("SELECT COUNT(*) FROM fill_fees").fetchone()[0]
+        apps_before = connection.execute("SELECT COUNT(*) FROM fill_applications").fetchone()[0]
+    finally:
+        connection.close()
+
+    reopened = post_fill()
+    assert reopened.status_code == 200
+    assert "already started" not in reopened.get_data(as_text=True)
+    assert len(calls) == 2
+    assert calls[1].get("continue_existing") is True
+    assert not calls[1].get("start_nonce")
+    assert calls[1].get("application_id") == str(application_id) or calls[1].get("application_id") == application_id
+    assert get_application(application_id)["status"] == "started"
+    connection = sqlite3.connect(database)
+    try:
+        assert connection.execute("SELECT COUNT(*) FROM fill_fees").fetchone()[0] == fees_before
+        assert connection.execute("SELECT COUNT(*) FROM fill_applications").fetchone()[0] == apps_before
+    finally:
+        connection.close()
+
+    app.extensions.setdefault("local_browser_sessions", {})[1] = type(
+        "LiveBrowser", (), {"_browser_alive": lambda self: True}
+    )()
+    blocked = post_fill()
+    assert blocked.status_code == 400
+    assert "already started" in blocked.get_data(as_text=True)
+    assert "Submit नहीं हुआ" in blocked.get_data(as_text=True)
+    assert len(calls) == 2
+
+    app.extensions["local_browser_sessions"][1] = type(
+        "DeadBrowser", (), {"_browser_alive": lambda self: False}
+    )()
+    after_close = post_fill()
+    assert after_close.status_code == 200
+    assert len(calls) == 3
+    assert calls[2].get("continue_existing") is True

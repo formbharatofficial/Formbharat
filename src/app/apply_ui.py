@@ -28,7 +28,9 @@ from app.fill_fee import (
     create_test_order,
     fee_settings,
     record_checkout_event,
+    get_application,
     has_paid_fee,
+    latest_started_application,
     latest_fee,
     payment_lookup,
     upi_link,
@@ -311,6 +313,16 @@ OTHER_FILL_PAY_PAGE = """
 <input type="hidden" name="application_id" value="{{ application_id }}">
 <button class="fb-go" id="formbharat-start-fill" type="submit">फॉर्म भरो</button>
 </form>
+{% if application_status == 'started' %}
+<p class="fb-note">यह application पहले शुरू हो चुका है। नया शुल्क नहीं कटेगा और नया application नहीं बनेगा।</p>
+<form method="POST" action="{{ fill_url }}">
+<input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+<input type="hidden" name="service" value="{{ service }}">
+<input type="hidden" name="application_id" value="{{ again_application_id }}">
+<input type="hidden" name="again" value="yes">
+<button class="fb-go" id="formbharat-again-fill" type="submit">फिर से भरो</button>
+</form>
+{% endif %}
 <p>Edge में यह पन्ना खुलेगा: {{ form_url }}</p>
 <p>{{ pay_note }}</p>
 </div>
@@ -756,6 +768,56 @@ def _form_page_url(vacancy):
     if board:
         return _http_url(board.get("portal_url"))
     return ""
+
+
+def _agent_session_running(slot):
+    """True while this profile still has a live browser in this process."""
+    try:
+        sessions = current_app.extensions.get("local_browser_sessions") or {}
+    except RuntimeError:
+        return False
+    browser = sessions.get(slot)
+    if browser is None:
+        return False
+    alive = getattr(browser, "_browser_alive", None)
+    if not callable(alive):
+        return True
+    try:
+        return bool(alive())
+    except Exception:
+        return True
+
+
+def _claim_plain_fill(application_id, slot, *, vacancy_id=None, form_key=""):
+    """Start once. A started application with no live Edge session reopens.
+
+    A browser that is still open keeps the existing refusal, so two agents
+    are not started for the same profile at the same time. Reopen does not
+    create a fee or a new application and does not issue a second start token.
+    """
+    from app.fill_fee import claim_agent_start
+
+    try:
+        granted = claim_agent_start(
+            application_id,
+            slot,
+            vacancy_id=vacancy_id,
+            form_key=form_key,
+        ) or {}
+        return granted.get("start_nonce"), False
+    except FillFeeError as error:
+        if "already started" not in str(error).casefold():
+            raise
+        if _agent_session_running(slot):
+            raise
+        claim_agent_start(
+            application_id,
+            slot,
+            vacancy_id=vacancy_id,
+            form_key=form_key,
+            continue_existing=True,
+        )
+        return None, True
 
 
 def _site_fill(
@@ -1313,6 +1375,7 @@ def register_apply_routes(app):
             settings = fee_settings()
             checkout = checkout_public(open_fee)
             token = issue_csrf_token()
+            started_application = latest_started_application(slot, form_key=form["key"])
             return render_template_string(
                 OTHER_FILL_PAY_PAGE,
                 title=choice["title"],
@@ -1323,6 +1386,19 @@ def register_apply_routes(app):
                 form_url=form["url"],
                 pay_note=_flow(form["key"])["pay_note"],
                 application_id=(open_fee or {}).get("application_id") or "",
+                again_application_id=(
+                    (started_application or {}).get("id")
+                    or (open_fee or {}).get("application_id")
+                    or ""
+                ),
+                application_status=(
+                    (started_application or {}).get("status")
+                    or (
+                        (get_application(open_fee["application_id"]) or {}).get("status")
+                        if open_fee and open_fee.get("application_id")
+                        else ""
+                    )
+                ),
                 paid=has_paid_fee(0, slot, form["key"]),
                 collectable=settings["collectable"],
                 status=(open_fee or {}).get("status", "unpaid"),
@@ -1829,11 +1905,11 @@ def register_apply_routes(app):
                 )
                 continue_existing = True
             else:
-                # A second plain POST must not start the agent again.
-                # Resume and Again already pass continue_existing above.
-                start_nonce = claim_agent_start(
+                # A started application whose Edge window is gone reopens.
+                # A browser that is still open stays refused.
+                start_nonce, continue_existing = _claim_plain_fill(
                     application_id, slot, vacancy_id=vacancy_id,
-                ).get("start_nonce")
+                )
             result = _site_fill(
                 slot,
                 page_url,
@@ -1904,11 +1980,11 @@ def register_apply_routes(app):
                 )
                 continue_existing = True
             else:
-                # A second plain POST must not start the agent again.
-                # Resume and Again already pass continue_existing above.
-                start_nonce = claim_agent_start(
+                # A started application whose Edge window is gone reopens.
+                # A browser that is still open stays refused.
+                start_nonce, continue_existing = _claim_plain_fill(
                     application_id, slot, form_key=form_key,
-                ).get("start_nonce")
+                )
             result = _site_fill(
                 slot,
                 form["url"],
