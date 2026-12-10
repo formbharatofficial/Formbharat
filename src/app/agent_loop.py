@@ -504,6 +504,11 @@ def execute_validated_actions(
             })
             _log_action(session, action, "failed", type(error).__name__)
             continue
+        if getattr(browser, "_needs_replan", False):
+            browser._needs_replan = False
+            out["reobserve"] = True
+            _log_action(session, action, "reobserve", "page_changed")
+            break
         if done:
             acted += 1
             _log_action(session, action, "acted", "browser_actions")

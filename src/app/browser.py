@@ -1056,6 +1056,16 @@ class BrowserSession:
         except Exception:
             return
 
+    def _field_xhr_open(self):
+        return time.monotonic() < float(getattr(self, "_field_xhr_until", 0) or 0)
+
+    def _arm_field_xhr(self):
+        """Let the page ask its own site for the next list while a field is written."""
+        self._field_xhr_until = time.monotonic() + 8
+
+    def _close_field_xhr(self):
+        self._field_xhr_until = 0
+
     def _guard_network_request(self, route):
         """Enforce a browser-network method boundary below page JavaScript."""
         request = route.request
@@ -1106,6 +1116,11 @@ class BrowserSession:
                     request.method, resource_type, request.url, outcome, "allowed_human_cookie",
                 )
                 return
+        page_url = ""
+        try:
+            page_url = getattr(self._page, "url", "") if self._page is not None else ""
+        except Exception:
+            page_url = ""
         allowed, reason = network_decision(
             request.method,
             resource_type,
@@ -1115,6 +1130,8 @@ class BrowserSession:
             opening=opening,
             human_handoff=self._handoff_required,
             handoff_origin=self._handoff_origin,
+            field_xhr=self._field_xhr_open(),
+            page_origin=page_url,
         )
         if allowed and reason == "allowed_open" and not redirected:
             self._opening_used = True
@@ -2614,6 +2631,7 @@ class BrowserSession:
                     needles.append(needle)
         if not needles:
             return ""
+        self._arm_field_xhr()
         try:
             info = page.evaluate("""(needles) => {
                 const fold=(v)=>String(v||"").replace(/\\s+/g," ").trim().toLowerCase();
@@ -2821,6 +2839,8 @@ class BrowserSession:
                             const rowText = (row && row.innerText) || "";
                             if (!wordHit(caption, needle) && !wordHit(input.value || "", needle) && !wordHit(rowText, needle)) continue;
                             if (candidates.length > 1 && !wordHit(caption, needle) && !wordHit(input.value || "", needle)) continue;
+                            const own = (caption + " " + (input.id || "") + " " + (input.name || "")).toLowerCase();
+                            if (/declar|hereby|consent|\\bagree\\b|i agree/.test(own)) continue;
                             input.click();
                             return !!input.checked;
                         }
@@ -4335,13 +4355,17 @@ class BrowserSession:
         if self._actor != "ai" or self._handoff_required:
             return False
         if self._planned_url and (page.url or "") != self._planned_url:
-            self._show_handoff(page, "stale_page_action")
+            self._needs_replan = True
             return False
         if self._planned_marker:
             if self._brief_marker(self._page_brief(page)) != self._planned_marker:
-                self._show_handoff(page, "stale_page_action")
+                # Dependent dropdowns change the form after a field write.
+                # Re-read the page instead of stopping for review.
+                self._needs_replan = True
                 return False
         name = str(action.get("action") or "")
+        if name == "click":
+            self._close_field_xhr()
         if name == "close":
             return self._close_dialog(page)
         if name == "click":
@@ -5415,6 +5439,19 @@ class BrowserSession:
             ):
                 self._wait_page(page)
                 continue
+            # The form changed under a planned action (a lookup added options).
+            # Look again, a few times, instead of pausing.
+            if cycle.get("reobserve") and not page_moved:
+                replans = int(getattr(self, "_stale_replans", 0) or 0)
+                if replans < 3:
+                    self._stale_replans = replans + 1
+                    self._planned_marker = None
+                    self._planned_url = None
+                    try:
+                        page.wait_for_timeout(400)
+                    except Exception:
+                        pass
+                    continue
             break
 
         page = self._live_page()
@@ -5552,6 +5589,7 @@ class BrowserSession:
         allowed, _reason, _ = self._gateway_authorize(page, "select", target, info)
         if not allowed:
             return False
+        self._arm_field_xhr()
         armed = self._prepare_cascade_permit(page, identity, name, needles)
         try:
             result = page.evaluate(
@@ -5762,6 +5800,7 @@ class BrowserSession:
         allowed, _reason, _ = self._gateway_authorize(page, "type", target, info)
         if not allowed:
             return False
+        self._arm_field_xhr()
         max_len = str(info.get("maxlength") or "").strip()
         if max_len.isdigit() and int(max_len) > 0 and len(str(value)) > int(max_len):
             # Leave character-cell groups to _type_labeled.

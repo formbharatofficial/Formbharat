@@ -392,7 +392,7 @@ def _human_challenge(method, resource_type, url, handoff_origin):
     return method == "POST" and resource_type in {"document", "fetch", "xhr"}
 
 
-def network_decision(method, resource_type, url, permit=None, now=None, redirected=False, opening=False, human_handoff=False, handoff_origin=None):
+def network_decision(method, resource_type, url, permit=None, now=None, redirected=False, opening=False, human_handoff=False, handoff_origin=None, field_xhr=False, page_origin=None):
     """Return (allowed, reason) for one browser request.
 
     GET/HEAD/OPTIONS that only retrieve data are allowed, including
@@ -444,6 +444,22 @@ def network_decision(method, resource_type, url, permit=None, now=None, redirect
         if int(permit.get("document_remaining") or 0) <= 0 or not _document_target_matches(url, permit):
             return False, "network_navigation_blocked"
         return True, "allowed_navigation"
+    # A field change may ask the same site for the next dropdown or a
+    # validation. That is not a navigation. Document posts, payment, OTP,
+    # captcha, and final-submit endpoints stay blocked.
+    if (
+        field_xhr
+        and method == "POST"
+        and resource_type in {"fetch", "xhr"}
+        and page_origin
+        and _origin(url) == _origin(page_origin)
+    ):
+        if (
+            _WRITE_PROTECTED_ENDPOINT.search(endpoint)
+            or _HANDOFF_FORBIDDEN_ENDPOINT.search(endpoint)
+        ):
+            return False, "network_protected_endpoint"
+        return True, "allowed_field_xhr"
     if method != "POST" or resource_type not in {"document", "fetch", "xhr"}:
         return False, "network_action_blocked"
     if not _permit_live(permit, moment) or not _same_origin(url, permit):
