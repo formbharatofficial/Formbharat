@@ -6,23 +6,133 @@ import secrets
 import tempfile
 import threading
 import time
+from datetime import datetime, timezone
 from pathlib import Path
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import parse_qsl, urljoin, urlsplit
 
 from app.safety_controller import (
     FINAL_CUE_PATTERN,
     PROTECTED_CONTEXT_PATTERN,
     ActionGateway,
     _plain_path,
+    _append_diag_jsonl,
     append_auto_resume_log,
     append_network_guard_log,
     append_safety_pause_diagnostic,
+    sanitize_diagnostic_url,
     build_safety_pause_record,
     handoff_reason,
     network_decision,
     new_network_permit,
     permits_page_update,
 )
+
+_HIDE_WEBDRIVER_JS = """
+Object.defineProperty(Navigator.prototype, "webdriver", {
+  get: function () { return undefined; },
+  configurable: true
+});
+"""
+
+
+def hide_webdriver_enabled():
+    """Opt-in experiment. Default off, so Edge launches exactly as before."""
+    return os.environ.get("FORMBHARAT_HIDE_WEBDRIVER", "").strip() == "1"
+
+
+def _is_sarathi_host(url):
+    host = urlsplit(str(url or "")).netloc.lower().split("@")[-1].split(":")[0]
+    return host == "sarathi.parivahan.gov.in"
+
+
+def _is_otp_endpoint(url):
+    return "getotpfromsarathi.do" in urlsplit(str(url or "")).path.lower()
+
+
+def _diag_name(name):
+    text = " ".join(str(name or "").split())[:80]
+    if not text or re.search(r"\d{6,}", text):
+        return ""
+    return text
+
+
+def _post_parameter_names(body, content_type=""):
+    """Names only. Empty names are listed separately. Values are never returned."""
+    if isinstance(body, bytes):
+        text = body.decode("utf-8", "replace")
+    else:
+        text = str(body or "")
+    ctype = str(content_type or "").lower()
+    names = []
+    empty = []
+
+    def add(name, blank):
+        cleaned = _diag_name(name)
+        if not cleaned:
+            return
+        if cleaned not in names:
+            names.append(cleaned)
+        if blank and cleaned not in empty:
+            empty.append(cleaned)
+
+    if "multipart/form-data" in ctype:
+        for name in re.findall(r'name="([^"]*)"', text):
+            add(name, False)
+        return names, empty
+    if "application/json" in ctype:
+        import json
+        try:
+            data = json.loads(text)
+        except Exception:
+            data = None
+        if isinstance(data, dict):
+            for key, value in data.items():
+                blank = value is None or (isinstance(value, str) and not value.strip())
+                add(key, blank)
+        return names, empty
+    for name, value in parse_qsl(text, keep_blank_values=True):
+        add(name, not str(value).strip())
+    return names, empty
+
+
+def _header_names(headers):
+    found = []
+    for key in headers or {}:
+        name = str(key or "").strip().lower()
+        if name and name not in found and not re.search(r"\d{6,}", name):
+            found.append(name[:60])
+    return sorted(found)
+
+
+def _cookie_names(cookie_header):
+    names = []
+    for part in str(cookie_header or "").split(";"):
+        name = _diag_name(part.split("=", 1)[0].strip())
+        if name and name not in names:
+            names.append(name)
+    return names
+
+
+def classify_otp_response(status, text):
+    """Map a response to a class. The response text itself is not kept."""
+    folded = " ".join(str(text or "").casefold().split())
+    if (
+        "valid captcha" in folded
+        or "invalid captcha" in folded
+        or "enter the captcha" in folded
+    ):
+        return "invalid_captcha"
+    if "bad request" in folded or "cannot be processed" in folded:
+        return "bad_request"
+    if (
+        "otp has been sent" in folded
+        or "otp sent" in folded
+        or "sms sent" in folded
+        or "has been sent to" in folded
+    ):
+        return "otp_sent"
+    return "other"
+
 
 _NAVIGATION_ACTIONS = {"click", "close"}
 _FIELD_ACTIONS = {"type", "select", "check", "attach"}
@@ -285,8 +395,13 @@ class Browser:
         executable = Browser.resolve_browser_executable()
         if executable:
             kwargs["executable_path"] = executable
+        args = []
         if os.name != "nt":
-            kwargs["args"] = ["--no-sandbox", "--disable-dev-shm-usage"]
+            args.extend(["--no-sandbox", "--disable-dev-shm-usage"])
+        if hide_webdriver_enabled():
+            args.append("--disable-blink-features=AutomationControlled")
+        if args:
+            kwargs["args"] = args
         return kwargs
 
     def open(self, url):
@@ -419,11 +534,15 @@ class BrowserSession:
             **Browser._launch_kwargs(str(self.url or "").lower().startswith("file:"))
         )
         self._context = self._browser.new_context(service_workers="block")
+        if hide_webdriver_enabled():
+            self._context.add_init_script(_HIDE_WEBDRIVER_JS)
+        self._install_otp_request_log(self._context)
         self._context.route("**/*", self._guard_network_request)
         if not hasattr(self._context, "route_web_socket"):
             raise RuntimeError("Browser network guard requires Playwright WebSocket routing support")
         self._context.route_web_socket("**/*", self._guard_web_socket)
         self._page = self._context.new_page()
+        self._remember_webdriver()
         secret = self._handoff_secret
         self._page.add_init_script("""
             (() => {
@@ -856,6 +975,80 @@ class BrowserSession:
                 registration_identity=getattr(self, "_resume_registration_identity", None),
             )
         return {"resumed": True}
+
+    def _remember_webdriver(self):
+        try:
+            self._navigator_webdriver = self._page.evaluate("() => navigator.webdriver")
+        except Exception:
+            self._navigator_webdriver = None
+
+    def _install_otp_request_log(self, context):
+        """Watch Sarathi posts. Does not change the request or the guard."""
+        def on_response(response):
+            try:
+                self._log_sarathi_post(response)
+            except Exception:
+                return
+        try:
+            context.on("response", on_response)
+        except Exception:
+            return
+
+    def _log_sarathi_post(self, response):
+        request = response.request
+        if str(request.method or "").upper() != "POST":
+            return
+        url = str(request.url or "")
+        otp = _is_otp_endpoint(url)
+        if not otp and not _is_sarathi_host(url):
+            return
+        try:
+            headers = request.headers or {}
+        except Exception:
+            headers = {}
+        try:
+            body = request.post_data or ""
+        except Exception:
+            body = ""
+        names, empty = _post_parameter_names(body, headers.get("content-type", ""))
+        record = {
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "kind": "otp" if otp else "sarathi_post",
+            "url": sanitize_diagnostic_url(url),
+            "resource": str(request.resource_type or "").lower()[:24],
+            "parameter_names": names,
+            "empty_parameter_names": empty,
+            "hide_webdriver": hide_webdriver_enabled(),
+            "http_status": int(response.status or 0),
+        }
+        if not otp:
+            try:
+                _append_diag_jsonl("otp_request.jsonl", record)
+            except Exception:
+                return
+            return
+        header_names = _header_names(headers)
+        present = set(header_names)
+        response_text = ""
+        try:
+            response_text = response.text()
+        except Exception:
+            response_text = ""
+        record.update({
+            "header_names": header_names,
+            "has_x_requested_with": "x-requested-with" in present,
+            "has_origin": "origin" in present,
+            "has_referer": "referer" in present,
+            "has_content_type": "content-type" in present,
+            "cookie_names": _cookie_names(headers.get("cookie", "")),
+            "navigator_webdriver": getattr(self, "_navigator_webdriver", None),
+            "response_class": classify_otp_response(response.status, response_text),
+            "response_length": len(response_text),
+        })
+        try:
+            _append_diag_jsonl("otp_request.jsonl", record)
+        except Exception:
+            return
 
     def _guard_network_request(self, route):
         """Enforce a browser-network method boundary below page JavaScript."""
