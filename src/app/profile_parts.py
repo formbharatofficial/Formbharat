@@ -219,10 +219,14 @@ def address_written(value, field):
     text = str(value or "").strip()
     parts = address_lines(text)
     slot = address_slot(field)
-    if slot in {"house", "street", "location"}:
-        # The profile currently stores one freeform address. Delimiters do not
-        # prove which segment is house, street, or locality; leave split boxes
-        # for the user unless structured source keys are added and verified.
+    if slot == "location":
+        return text
+    if slot == "house" and len(parts) >= 2:
+        return parts[0]
+    if slot == "street" and len(parts) >= 2:
+        return parts[1]
+    if slot in {"house", "street"}:
+        # One freeform line is not split into house and street.
         return ""
     return text
 

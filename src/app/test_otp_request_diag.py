@@ -34,15 +34,15 @@ def test_parameter_names_and_response_class_drop_values():
     assert classify_otp_response(500, "nope") == "other"
 
 
-def test_hide_webdriver_flag_defaults_off(monkeypatch):
+def test_hide_webdriver_is_on_unless_opted_out(monkeypatch):
     monkeypatch.delenv("FORMBHARAT_HIDE_WEBDRIVER", raising=False)
-    assert hide_webdriver_enabled() is False
-    args = Browser._launch_kwargs(True).get("args") or []
-    assert "--disable-blink-features=AutomationControlled" not in args
-    monkeypatch.setenv("FORMBHARAT_HIDE_WEBDRIVER", "1")
     assert hide_webdriver_enabled() is True
     args = Browser._launch_kwargs(True).get("args") or []
     assert "--disable-blink-features=AutomationControlled" in args
+    monkeypatch.setenv("FORMBHARAT_HIDE_WEBDRIVER", "0")
+    assert hide_webdriver_enabled() is False
+    args = Browser._launch_kwargs(True).get("args") or []
+    assert "--disable-blink-features=AutomationControlled" not in args
 
 
 _PAGE = """<!doctype html><html><body>
@@ -127,7 +127,7 @@ def test_otp_and_earlier_post_logs_names_only(monkeypatch, tmp_path):
         otps = [row for row in rows if row.get("kind") == "otp"]
         assert posts and "stName" in posts[0]["parameter_names"]
         assert "emptyBox" in posts[0]["empty_parameter_names"]
-        assert posts[0]["hide_webdriver"] is False
+        assert posts[0]["hide_webdriver"] is True
         assert otps
         otp = otps[-1]
         assert otp["parameter_names"] == ["mobileNumber", "captcha", "checkBox"]
@@ -141,8 +141,8 @@ def test_otp_and_earlier_post_logs_names_only(monkeypatch, tmp_path):
         assert otp["response_class"] == "bad_request"
         assert otp["http_status"] == 200
         assert otp["response_length"] > 0
-        assert otp["hide_webdriver"] is False
-        assert otp["navigator_webdriver"] is True
+        assert otp["hide_webdriver"] is True
+        assert otp["navigator_webdriver"] is not True
     finally:
         server.shutdown()
 

@@ -116,8 +116,13 @@ def _page_is_clear(evidence):
     """Page evidence shows no credential, challenge, payment, or final step."""
     if not isinstance(evidence, dict) or evidence.get("read") is not True:
         return False, "user_handoff_ambiguous_progression"
-    # Empty captcha/OTP inputs always block. Filled ones may leave cue words in text.
-    if evidence.get("has_unfilled_otp") or evidence.get("has_unfilled_captcha"):
+    # Empty captcha/OTP inputs always block, except the captcha at the bottom of
+    # the learner application form. That box stays for the person; it must not
+    # freeze name, date, and address filling. A visible OTP box still blocks.
+    final_captcha = bool(evidence.get("ll_final_captcha_only")) and not evidence.get("has_unfilled_otp")
+    if evidence.get("has_unfilled_otp") or (
+        evidence.get("has_unfilled_captcha") and not final_captcha
+    ):
         return False, "user_handoff_protected_page"
     captcha_control = bool(evidence.get("has_captcha_control"))
     otp_control = bool(evidence.get("has_otp_control"))
@@ -126,13 +131,13 @@ def _page_is_clear(evidence):
     captcha_filled = captcha_control and not evidence.get("has_unfilled_captcha")
     otp_filled = otp_control and not evidence.get("has_unfilled_otp")
     challenges_satisfied = captcha_filled or otp_filled
-    if evidence.get("sensitive_inputs") and not challenges_satisfied:
+    if evidence.get("sensitive_inputs") and not challenges_satisfied and not final_captcha:
         return False, "user_handoff_protected_page"
     text = str(evidence.get("page_text") or "")
     strip_parts = []
     if otp_filled or not otp_control:
         strip_parts.append(r"otp|one[ -]?time password|verification code|security code|access code")
-    if captcha_filled or not captcha_control:
+    if captcha_filled or not captcha_control or final_captcha:
         strip_parts.append(r"(?<!no )(?<!without )captcha")
     check_text = text
     if strip_parts and check_text:
@@ -147,8 +152,15 @@ def _page_is_clear(evidence):
     # Full-page protected flag can see past the short page_text sample. When no
     # OTP/CAPTCHA control is present, only keep it if stripped text still hits
     # password/payment/final cues — or when we have no text sample to recheck.
+    if final_captcha and check_text:
+        check_text = re.sub(
+            r"\b(hereby declare|i declare|declaration)\b",
+            " ",
+            check_text,
+            flags=re.IGNORECASE,
+        )
     if evidence.get("protected") and not challenges_satisfied:
-        if otp_control or captcha_control:
+        if (otp_control or captcha_control) and not final_captcha:
             return False, "user_handoff_protected_page"
         if not text:
             return False, "user_handoff_protected_page"
@@ -158,10 +170,12 @@ def _page_is_clear(evidence):
         # the deep flag was OTP/CAPTCHA wording alone — allow fill to continue.
         if check_text and _PROTECTED_CONTEXT.search(check_text):
             return False, "user_handoff_protected_page"
-        if text and _has_active_final_cue(text):
+        final_text = check_text if final_captcha else text
+        if final_text and _has_active_final_cue(final_text):
             return False, "user_handoff_possible_final_step"
     if text:
-        if _has_active_final_cue(text):
+        final_text = check_text if final_captcha else text
+        if _has_active_final_cue(final_text):
             return False, "user_handoff_possible_final_step"
         return True, "allowed"
     if evidence.get("final"):

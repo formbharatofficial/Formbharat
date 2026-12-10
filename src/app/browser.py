@@ -36,8 +36,8 @@ Object.defineProperty(Navigator.prototype, "webdriver", {
 
 
 def hide_webdriver_enabled():
-    """Opt-in experiment. Default off, so Edge launches exactly as before."""
-    return os.environ.get("FORMBHARAT_HIDE_WEBDRIVER", "").strip() == "1"
+    """Hide the automation flag unless FORMBHARAT_HIDE_WEBDRIVER=0."""
+    return os.environ.get("FORMBHARAT_HIDE_WEBDRIVER", "").strip() != "0"
 
 
 def _is_sarathi_host(url):
@@ -797,10 +797,13 @@ class BrowserSession:
         if self._page_looks_like_otp_challenge(page):
             return True
         evidence = self._page_evidence(page)
-        if evidence.get("has_unfilled_otp") or evidence.get("has_unfilled_captcha"):
+        if evidence.get("has_unfilled_otp"):
             return True
-        if evidence.get("has_otp_control") or evidence.get("has_captcha_control"):
-            return True
+        if not evidence.get("ll_final_captcha_only"):
+            if evidence.get("has_unfilled_captcha"):
+                return True
+            if evidence.get("has_otp_control") or evidence.get("has_captcha_control"):
+                return True
         from app.safety_controller import _page_is_clear
 
         clear, _reason = _page_is_clear(evidence)
@@ -845,10 +848,13 @@ class BrowserSession:
             evidence = self._page_evidence(page)
         except Exception:
             evidence = {}
-        if evidence.get("has_unfilled_otp") or evidence.get("has_unfilled_captcha"):
+        if evidence.get("has_unfilled_otp"):
             return True
-        if evidence.get("has_otp_control") or evidence.get("has_captcha_control"):
-            return True
+        if not evidence.get("ll_final_captcha_only"):
+            if evidence.get("has_unfilled_captcha"):
+                return True
+            if evidence.get("has_otp_control") or evidence.get("has_captcha_control"):
+                return True
         try:
             return bool(self._page_looks_like_otp_challenge(page))
         except Exception:
@@ -1575,7 +1581,7 @@ class BrowserSession:
                 page_text = (page_text + "\n" + chunk).strip()[:4000]
         if not read_any:
             return {"read": False}
-        return {
+        evidence = {
             "read": True,
             "protected": protected,
             "final": final,
@@ -1589,6 +1595,15 @@ class BrowserSession:
             "scanned_chars": chars,
             "page_text": page_text,
         }
+        # Learner application with only the final captcha left. Hidden OTP
+        # carry-over fields are already ignored. A Generate OTP button is not.
+        if (
+            not has_unfilled_otp
+            and self._page_has_portal_profile_ids(page)
+            and not self._visible_generate_otp(page)
+        ):
+            evidence["ll_final_captcha_only"] = True
+        return evidence
 
     def _content(self, page):
         """Page HTML with each select's current choice written as its selected option."""
@@ -1766,7 +1781,9 @@ class BrowserSession:
         # Application details on screen ⇒ OTP step already passed unless an
         # empty challenge box is still waiting for the person.
         if self._page_has_portal_profile_ids(page):
-            return unfilled
+            if self._visible_generate_otp(page) or evidence.get("has_unfilled_otp"):
+                return True
+            return False
         if self._visible_generate_otp(page):
             return True
         if unfilled:
@@ -2999,6 +3016,19 @@ class BrowserSession:
             return bool(page.evaluate(
                 """(phrases) => {
                     const match = (text) => phrases.some((item) => String(text || "").toLowerCase().includes(item));
+                    const mover = Array.from(document.querySelectorAll("button, input[type=button]")).find((el) => {
+                        const label = String(el.value || el.textContent || "").replace(/\\s+/g, " ").trim();
+                        return label === "=>" || label === ">>";
+                    });
+                    if (mover) {
+                        for (const select of document.querySelectorAll("select")) {
+                            const option = Array.from(select.options).find((item) => match(item.text));
+                            if (!option) continue;
+                            option.selected = true;
+                            mover.click();
+                            return true;
+                        }
+                    }
                     for (const select of document.querySelectorAll("select")) {
                         const option = Array.from(select.options).find((item) => match(item.text));
                         if (!option) continue;
@@ -3036,8 +3066,9 @@ class BrowserSession:
         evidence = self._page_evidence(page)
         if evidence.get("read") is not True:
             return False
-        unfilled = bool(evidence.get("has_unfilled_otp") or evidence.get("has_unfilled_captcha"))
-        if unfilled:
+        if evidence.get("has_unfilled_otp"):
+            return True
+        if evidence.get("has_unfilled_captcha") and not evidence.get("ll_final_captcha_only"):
             return True
         # The application is on screen and the challenge boxes are not empty.
         # A leftover Submit OTP button must not pause the rest of the form.
@@ -4888,7 +4919,9 @@ class BrowserSession:
             return False
         if evidence.get("read") is not True:
             return False
-        if evidence.get("has_unfilled_captcha") or evidence.get("has_unfilled_otp"):
+        if evidence.get("has_unfilled_otp"):
+            return False
+        if evidence.get("has_unfilled_captcha") and not evidence.get("ll_final_captcha_only"):
             return False
         if self._page_has_portal_profile_ids(page):
             return True
@@ -6257,8 +6290,21 @@ class BrowserSession:
             if district and select_id(dist_id, district, "district"):
                 applied = True
         if district:
+            def select_when_ready(element_id):
+                for _ in range(6):
+                    if select_id(element_id, district, "district"):
+                        return True
+                    try:
+                        current_page().wait_for_timeout(200)
+                    except Exception:
+                        return False
+                return False
+
             for sub_id in ("presSubDistrict", "permSubDistrict"):
-                if select_id(sub_id, district, "district"):
+                if select_when_ready(sub_id):
+                    applied = True
+            for village_id in ("presVillage", "permVillage", "village"):
+                if select_when_ready(village_id):
                     applied = True
 
         # Clear contaminated header/address pins that hold letters (e.g. surname).

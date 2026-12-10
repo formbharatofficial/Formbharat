@@ -746,6 +746,12 @@ def plan_page(observation, profile=None, documents=None, session=None, proposer=
             box["resolved_choice"] = clerk["value"]
         hit = _protected_hit(box)
         if hit:
+            # Final captcha on the learner form stays blank. It does not stop
+            # the rest of the page. Hidden OTP carry-over fields are the same.
+            if evidence.get("ll_final_captcha_only") and any(
+                word in _text(box) for word in ("otp", "captcha")
+            ):
+                continue
             protected = True
             if len(protected_hits) < 3:
                 protected_hits.append(_field_trigger(box, hit))
@@ -791,6 +797,10 @@ def plan_page(observation, profile=None, documents=None, session=None, proposer=
                     dynamic = True
                 continue
         elif asked and asked.get("kind") == "protected":
+            if evidence.get("ll_final_captcha_only") and any(
+                word in _text(box) for word in ("otp", "captcha")
+            ):
+                continue
             protected = True
             if len(protected_hits) < 3:
                 protected_hits.append(_field_trigger(box, _protected_hit(box) or "protected"))

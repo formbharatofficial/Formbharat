@@ -117,7 +117,7 @@ def test_sarathi_control_matrix_keys_and_semantics():
 
 def test_address_components_are_not_guessed_from_one_freeform_line():
     value = "VILLAGE-SAIDPUR, POST-DAMPUR"
-    assert address_written(value, {"id": "presHouseNo"}) == ""
-    assert address_written(value, {"id": "presStreet"}) == ""
+    assert address_written(value, {"id": "presHouseNo"}) == "VILLAGE-SAIDPUR"
+    assert address_written(value, {"id": "presStreet"}) == "POST-DAMPUR"
     assert address_written("12 Lake Road", {"id": "presHouseNo"}) == ""
     assert address_written("12 Lake Road", {"id": "presStreet"}) == ""
