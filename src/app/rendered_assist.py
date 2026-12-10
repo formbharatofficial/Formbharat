@@ -434,7 +434,10 @@ def assist_verified_profile(
             proposer=proposer,
         )
     elif learner_choice and callable(getattr(browser, "apply_learner_choices", None)):
-        html = browser.apply_learner_choices(learner_choice)
+        from app.legacy_portal import legacy_portal_enabled
+
+        if legacy_portal_enabled():
+            html = browser.apply_learner_choices(learner_choice)
     documents = saved_documents(selected) if stored is not None else None
     directory = tempfile.mkdtemp(prefix="fb-fit-")
     try:

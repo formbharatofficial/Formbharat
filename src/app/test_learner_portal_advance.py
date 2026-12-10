@@ -113,9 +113,12 @@ def test_apply_ai_guide_learner_choice_hands_off_to_universal(tmp_path):
         </body></html>""",
         encoding="utf-8",
     )
+    import os
+
     browser = BrowserSession()
     try:
         browser.open(home.resolve().as_uri())
+        os.environ["FORMBHARAT_LEGACY_PORTAL_CODE"] = "1"
         browser.apply_ai_guide(
             {"name": "Test Applicant"},
             learner_choice={"service": "learner"},
@@ -130,4 +133,5 @@ def test_apply_ai_guide_learner_choice_hands_off_to_universal(tmp_path):
         # Universal engine was entered (workflow session created).
         assert getattr(browser, "workflow_session", None) is not None
     finally:
+        os.environ.pop("FORMBHARAT_LEGACY_PORTAL_CODE", None)
         browser.close()

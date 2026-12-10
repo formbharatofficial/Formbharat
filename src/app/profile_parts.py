@@ -147,16 +147,28 @@ def format_dob(value, field):
     year, month, day = numbers
     if not (1 <= month <= 12 and 1 <= day <= 31 and 1900 <= year <= 2100):
         return str(value or "").strip()
-    hint = _blob(field)
-    kind = str(field.get("type") or "").lower() if isinstance(field, dict) else ""
-    if kind == "date" or "yyyy-mm-dd" in hint:
+    placeholder = ""
+    pattern = ""
+    kind = ""
+    compact = ""
+    if isinstance(field, dict):
+        placeholder = str(field.get("placeholder") or "")
+        pattern = str(field.get("pattern") or "")
+        kind = str(field.get("type") or "").lower()
+        compact = re.sub(
+            r"[^a-z0-9]",
+            "",
+            f"{field.get('id') or ''}{field.get('name') or ''}".casefold(),
+        )
+    shape = f"{placeholder} {pattern} {kind}".casefold()
+    if kind == "date" or "yyyy-mm-dd" in shape:
         return f"{year:04d}-{month:02d}-{day:02d}"
-    if "dd/mm" in hint:
+    if "dd/mm" in shape:
         return f"{day:02d}/{month:02d}/{year:04d}"
-    if "dd-mm" in hint or "dd.mm" in hint:
+    if "dd-mm" in shape or "dd.mm" in shape:
         return f"{day:02d}-{month:02d}-{year:04d}"
-    # Sarathi and many Indian LL forms use text boxes named dateOfBirth.
-    if "dateofbirth" in hint.replace(" ", "") or hint.strip() in {"dob", "birth"}:
+    # A box whose own id is dateOfBirth, with no placeholder, uses day-month-year.
+    if "dateofbirth" in compact:
         return f"{day:02d}-{month:02d}-{year:04d}"
     return str(value or "").strip()
 

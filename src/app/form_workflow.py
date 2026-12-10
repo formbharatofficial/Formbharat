@@ -1017,6 +1017,7 @@ def fields_from_controls(controls):
             "section": item.get("section") or "",
             "relation": item.get("relation") or "",
             "maxlength": item.get("maxlength") or "",
+            "pattern": item.get("pattern") or "",
             "options": [
                 {"label": option} if isinstance(option, str) else option
                 for option in (item.get("options") or [])

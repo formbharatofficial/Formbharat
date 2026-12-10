@@ -272,7 +272,8 @@ def test_state_select_posts_stateSelectBean():
         server.shutdown()
 
 
-def test_ll_form_fills_from_profile_with_readback_after_otp():
+def test_ll_form_fills_from_profile_with_readback_after_otp(monkeypatch):
+    monkeypatch.setenv("FORMBHARAT_LEGACY_PORTAL_CODE", "1")
     _Portal.seen = []
     _Portal.human_cookie = []
     server = _serve(_Portal)

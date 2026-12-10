@@ -613,7 +613,9 @@ def classify_action(action, control=None):
             return False, "user_handoff_submit_capable_control"
         if _SENSITIVE.search(_without_postal_words(metadata)):
             return False, "user_handoff_sensitive_control"
-        if is_sarathi_learner_entry_control(control):
+        from app.legacy_portal import legacy_portal_enabled
+
+        if legacy_portal_enabled() and is_sarathi_learner_entry_control(control):
             return True, "allowed_sarathi_ll_entry"
         if kind == "link" and control.get("href") and label not in {"login", "pay", "payment"}:
             return True, "allowed"

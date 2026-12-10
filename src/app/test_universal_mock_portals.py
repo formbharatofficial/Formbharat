@@ -497,7 +497,7 @@ class _RecordingProvider:
 
 
 def test_app_flow_calls_gemini_when_provider_available():
-    """With an available provider, universal App Flow must call understand+plan."""
+    """With an available provider, App Flow asks once for a field mapping."""
     from app.formbharat_agent import FormBharatAgent
 
     pages = {
@@ -510,20 +510,11 @@ def test_app_flow_calls_gemini_when_provider_available():
 <button type="button" style="width:120px;height:32px">Next</button>
 </body></html>""",
     }
-    understand_json = (
-        '{"page_purpose":"application","stage":"details","field_semantics":['
-        '{"ref":"name","profile_key":"name","person":"applicant","confidence":"high","ask_user":false},'
-        '{"ref":"email","profile_key":"email","person":"applicant","confidence":"high","ask_user":false}'
-        '],"required_info":["name","email"],"handoff":false,"notes":"clear form"}'
+    mapping = (
+        '[{"ref":"name","profile_key":"name"},'
+        '{"ref":"email","profile_key":"email"}]'
     )
-    plan_json = (
-        '{"next_phase":"fill_application","next_actions":['
-        '{"action":"type","target":"Applicant Name","profile_key":"name","reason":"mapped"},'
-        '{"action":"type","target":"Email","profile_key":"email","reason":"mapped"}'
-        '],"skip":[],"questions":[],"handoff":false}'
-    )
-    # Enough responses for multiple observe loops (understand+plan each).
-    provider = _RecordingProvider([understand_json, plan_json] * 6)
+    provider = _RecordingProvider([mapping] * 4)
     base, requests, stop = _serve(pages)
     browser = BrowserSession()
     browser.workflow_session = WorkflowSession()
@@ -533,9 +524,9 @@ def test_app_flow_calls_gemini_when_provider_available():
     try:
         browser.open(base + "/ai")
         browser.apply_ai_guide(PROFILE, proposer=_no_model)
-        assert provider.calls >= 2, f"expected Gemini understand+plan, got {provider.calls}"
+        assert provider.calls >= 1, f"expected one mapping call, got {provider.calls}"
         usage = getattr(browser.formbharat_agent, "usage", {}) or {}
-        assert int(usage.get("model_calls") or 0) >= 2
+        assert int(usage.get("model_calls") or 0) >= 1
         page = browser._live_page()
         assert page.locator("#name").input_value() == "Asha Singh"
         assert page.locator("#email").input_value() == "synthetic-profile@example.com"

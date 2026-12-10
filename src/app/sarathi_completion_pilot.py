@@ -17,6 +17,11 @@ URL = "https://sarathi.parivahan.gov.in/sarathiservice/stateSelection.do"
 
 
 def main():
+    from app.legacy_portal import legacy_portal_enabled
+
+    if not legacy_portal_enabled():
+        print("FORMBHARAT_LEGACY_PORTAL_CODE is off. The generic filler owns this site.")
+        return 0
     offline = {
         "mode": "offline_plus_live_probe",
         "note": "Field mapping from offline engine; live fill requires user CAPTCHA/OTP",

@@ -8,7 +8,8 @@ from app.browser import BrowserSession
 from app.safety_controller import ActionGateway, classify_action, is_sarathi_learner_entry_control
 
 
-def test_issue_button_with_contactless_onclick_is_allowed():
+def test_issue_button_with_contactless_onclick_is_allowed(monkeypatch):
+    monkeypatch.setenv("FORMBHARAT_LEGACY_PORTAL_CODE", "1")
     control = {
         "kind": "button",
         "type": "button",
@@ -103,7 +104,8 @@ def test_apply_for_learner_newlldet_anchor_allowed():
     assert allowed is True
 
 
-def test_advance_clicks_issue_button_with_contactless_onclick(tmp_path):
+def test_advance_clicks_issue_button_with_contactless_onclick(tmp_path, monkeypatch):
+    monkeypatch.setenv("FORMBHARAT_LEGACY_PORTAL_CODE", "1")
     instructions = tmp_path / "contactlessekyc.do.html"
     entry = tmp_path / "ll.html"
     home = tmp_path / "home.html"

@@ -3700,7 +3700,13 @@ class BrowserSession:
 
     def _dismiss_contactless(self, page):
         """Close contactless chrome only after learner entry was attempted when focused."""
-        if getattr(self, "_learner_focus", False) and self._advance_learner_licence_portal(page):
+        from app.legacy_portal import legacy_portal_enabled
+
+        if (
+            legacy_portal_enabled()
+            and getattr(self, "_learner_focus", False)
+            and self._advance_learner_licence_portal(page)
+        ):
             return True
         allowed, reason, _ = self._gateway_authorize(page, "close", "dialog", {"kind": "dialog"})
         if not allowed:
@@ -4011,6 +4017,7 @@ class BrowserSession:
                     id: el.id || "", placeholder: el.getAttribute("placeholder") || "",
                     aria_label: el.getAttribute("aria-label") || "", autocomplete: el.getAttribute("autocomplete") || "",
                     maxlength: el.getAttribute("maxlength") || "",
+                    pattern: el.getAttribute("pattern") || "",
                     legend: clean(legend).slice(0, 80),
                     section: context.section || ""};
                 if (el.tagName === "SELECT") {
@@ -4606,6 +4613,10 @@ class BrowserSession:
         # This closes the App Flow defect where learner_choice permanently
         # bypassed _apply_universal_workflow.
         if choice and decide is None:
+            from app.legacy_portal import legacy_portal_enabled
+
+            if not legacy_portal_enabled():
+                return _run_universal()
             self._learner_focus = True
             self._learner_choice = choice
             needles = []
@@ -4716,13 +4727,15 @@ class BrowserSession:
                 page = self._live_page()
             # Deterministic fill first — model is optional for known profile fields.
             self._apply_saved_answers(page, choice, profile)
-            if self._learner_focus and self._advance_learner_licence_portal(page):
+            from app.legacy_portal import legacy_portal_enabled
+
+            if legacy_portal_enabled() and self._learner_focus and self._advance_learner_licence_portal(page):
                 acted = True
                 continue
             brief = self._page_brief(page, needles)
             if brief.get("dialog"):
                 # Learner: use contactless entry link; do not only strip the popup.
-                if self._learner_focus and self._advance_learner_licence_portal(page):
+                if legacy_portal_enabled() and self._learner_focus and self._advance_learner_licence_portal(page):
                     acted = True
                     continue
                 if self._learner_focus:
@@ -4732,14 +4745,14 @@ class BrowserSession:
                 acted = True
                 continue
             self._apply_saved_answers(page, choice, profile)
-            if self._learner_focus and self._advance_learner_licence_portal(page):
+            if legacy_portal_enabled() and self._learner_focus and self._advance_learner_licence_portal(page):
                 acted = True
                 continue
             page = self._live_page()
             brief = self._page_brief(page, needles)
             if brief.get("protected") or brief.get("otp") or self._asks_for_otp_or_captcha(page):
                 # Choice-step Submit (auth / licence) before OTP handoff.
-                if self._click_sarathi_choice_step_submit(page):
+                if legacy_portal_enabled() and self._click_sarathi_choice_step_submit(page):
                     acted = True
                     continue
                 # Mobile and other safe profile fields still fill; CAPTCHA/OTP stay user-owned.
@@ -4747,7 +4760,7 @@ class BrowserSession:
                 for _ in range(3):
                     self._fill_safe_profile_fields(page, profile)
                     page = self._live_page()
-                if self._click_sarathi_choice_step_submit(page):
+                if legacy_portal_enabled() and self._click_sarathi_choice_step_submit(page):
                     acted = True
                     continue
                 self._show_handoff(
@@ -5147,7 +5160,13 @@ class BrowserSession:
                 portal_url = str((page.url if page is not None else "") or "").casefold()
             except Exception:
                 portal_url = ""
-            if page is not None and ("sarathi" in portal_url or "parivahan" in portal_url):
+            from app.legacy_portal import legacy_portal_enabled
+
+            if (
+                legacy_portal_enabled()
+                and page is not None
+                and ("sarathi" in portal_url or "parivahan" in portal_url)
+            ):
                 for _hop in range(8):
                     # Stop only when personal-detail portal fields exist (fname/…).
                     # newLL_displayNewLL choice step is "ready" for CAPTCHA later but
@@ -5236,7 +5255,9 @@ class BrowserSession:
             # Exception: Sarathi licence-type choice step still needs intermediate
             # Submit before personal fields (and CAPTCHA) appear.
             if otp_challenge and not application_fields_present:
-                if self._click_sarathi_choice_step_submit(page):
+                from app.legacy_portal import legacy_portal_enabled
+
+                if legacy_portal_enabled() and self._click_sarathi_choice_step_submit(page):
                     continue
                 if self._recover_fillable_page(page, profile):
                     continue
@@ -5512,7 +5533,9 @@ class BrowserSession:
             "learner", "ll", "learner_licence", "learners", "learner licence",
         }
         learner_service = self._learner_focus or bare_learner
-        if learner_service:
+        from app.legacy_portal import legacy_portal_enabled
+
+        if learner_service and legacy_portal_enabled():
             # Bare "learner" is not allowlisted — use portal hops. Named menu
             # labels like "Apply for Learner Licence" remain clickable.
             if self._advance_learner_licence_portal(page):
@@ -6043,7 +6066,13 @@ class BrowserSession:
         # Site-scoped last-pass: only when known Indian-LL portal ids exist.
         # Generic sites rely on label/semantic fill above — never force Sarathi
         # ids onto unrelated pages.
-        if self._page_has_portal_profile_ids(page) and self._force_sarathi_profile_ids(page, profile):
+        from app.legacy_portal import legacy_portal_enabled
+
+        if (
+            legacy_portal_enabled()
+            and self._page_has_portal_profile_ids(page)
+            and self._force_sarathi_profile_ids(page, profile)
+        ):
             applied = True
         return applied
 

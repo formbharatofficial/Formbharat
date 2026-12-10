@@ -165,7 +165,8 @@ def test_page_change_rejects_stale_target(tmp_path):
         browser.open(page.as_uri())
         browser._planned_url = "file:///previous-page.html"
         assert browser._perform_action(browser._page, {"action": "click", "target": "Next"}, {}) is False
-        assert browser._handoff_required is True
+        assert browser._needs_replan is True
+        assert browser._handoff_required is False
     finally:
         browser.close()
 
