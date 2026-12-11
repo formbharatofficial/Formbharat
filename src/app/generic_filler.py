@@ -18,7 +18,15 @@ from app.model_client import redact_outbound
 from app.profile import PROFILE_FIELDS
 from app.profile_parts import format_dob, name_parts, written_value
 from app.safety_controller import _append_diag_jsonl, sanitize_diagnostic_url
-from app.site_knowledge import field_fingerprint, lookup, remember, site_key_from_url
+from app.site_knowledge import (
+    field_fingerprint,
+    lookup,
+    lookup_navigation,
+    navigation_target_blocked,
+    remember,
+    remember_navigation,
+    site_key_from_url,
+)
 
 
 _MAX_ROUNDS = 4
@@ -476,3 +484,346 @@ def fill_visible_page(browser, provider, profile, observation=None, usage=None):
         "handoff": human_left,
         "url": url,
     }
+
+
+_GENERIC_INTENTS = {"app_fill", "fill", "apply", "autofill"}
+_PROGRESS_LABEL = re.compile(
+    r"^(next|continue|proceed|save and continue|save & continue|save and next|save & next)$",
+    re.IGNORECASE,
+)
+_CHOICE_SCRIPT = """() => {
+    const clean = (value) => String(value || "").replace(/\\s+/g, " ").trim();
+    const visible = (el) => {
+        const style = getComputedStyle(el);
+        const box = el.getBoundingClientRect();
+        return style.display !== "none" && style.visibility !== "hidden" && box.width > 8 && box.height > 8;
+    };
+    const dialogs = Array.from(document.querySelectorAll("[role=dialog], dialog, .modal, .popup")).filter(visible);
+    const root = dialogs.length ? dialogs[dialogs.length - 1] : document;
+    const emptyField = (el) => {
+        const type = (el.getAttribute("type") || el.type || "").toLowerCase();
+        if (["hidden", "submit", "button", "reset", "image", "checkbox", "radio", "file", "password"].includes(type)) return false;
+        if (!visible(el)) return false;
+        const shown = clean(el.value || "");
+        return !shown || /^(select|choose|please)\\b/i.test(shown);
+    };
+    const emptyFields = Array.from(root.querySelectorAll("input, select, textarea")).filter(emptyField).length;
+    const nodes = Array.from(root.querySelectorAll(
+        "a, button, input[type=button], input[type=submit], [role=button], [role=link]"
+    ));
+    const choices = [];
+    const seen = new Set();
+    for (const el of nodes) {
+        if (!visible(el) || el.disabled || el.getAttribute("aria-disabled") === "true") continue;
+        if (el.closest && el.closest("#formbharat-safety-handoff")) continue;
+        const type = (el.getAttribute("type") || "").toLowerCase();
+        if (["checkbox", "radio", "hidden", "file", "password"].includes(type)) continue;
+        const tag = el.tagName.toLowerCase();
+        const role = (el.getAttribute("role") || "").toLowerCase();
+        let kind = "tile";
+        if (tag === "a" || role === "link") kind = "link";
+        else if (tag === "button" || type === "button" || type === "submit" || role === "button") kind = "button";
+        const label = clean(el.getAttribute("aria-label") || el.value || el.innerText || "").slice(0, 100);
+        if (!label) continue;
+        const href = el.getAttribute("href") || "";
+        const key = kind + "|" + label.toLowerCase();
+        if (seen.has(key)) continue;
+        seen.add(key);
+        choices.push({
+            label: label,
+            kind: kind,
+            type: type || tag,
+            href: href.slice(0, 180),
+            id: el.id || "",
+        });
+        if (choices.length >= 25) break;
+    }
+    return {dialog: dialogs.length > 0, empty_fields: emptyFields, choices: choices, url: location.href};
+}"""
+_CLICK_SCRIPT = """(spec) => {
+    const clean = (value) => String(value || "").replace(/\\s+/g, " ").trim().toLowerCase();
+    const visible = (el) => {
+        const style = getComputedStyle(el);
+        const box = el.getBoundingClientRect();
+        return style.display !== "none" && style.visibility !== "hidden" && box.width > 8 && box.height > 8;
+    };
+    const dialogs = Array.from(document.querySelectorAll("[role=dialog], dialog, .modal, .popup")).filter(visible);
+    const root = dialogs.length ? dialogs[dialogs.length - 1] : document;
+    let el = spec.id ? document.getElementById(spec.id) : null;
+    if (el && root !== document && !root.contains(el)) el = null;
+    if (!el) {
+        const want = clean(spec.label);
+        el = Array.from(root.querySelectorAll(
+            "a, button, input[type=button], input[type=submit], [role=button], [role=link]"
+        )).find((node) => clean(node.getAttribute("aria-label") || node.value || node.innerText) === want);
+    }
+    if (!el) return false;
+    el.click();
+    return true;
+}"""
+
+
+def public_task(user_intent, choice, profile):
+    """Goal text safe to send to a model. Profile values are stripped."""
+    bits = []
+    intent = " ".join(str(user_intent or "").split())
+    if intent and intent.casefold() not in _GENERIC_INTENTS:
+        bits.append(intent)
+    if isinstance(choice, dict):
+        for key in ("goal", "task", "service", "entry"):
+            text = " ".join(str(choice.get(key) or "").split())
+            if text and text not in bits:
+                bits.append(text)
+    return _redact_text(" ".join(bits), profile).strip()[:300]
+
+
+def _navigation_blocked(choice):
+    label = " ".join(str((choice or {}).get("label") or "").split())
+    href = str((choice or {}).get("href") or "")
+    control_type = str((choice or {}).get("type") or "").lower()
+    if navigation_target_blocked(href):
+        return True
+    if navigation_target_blocked(label) and not _PROGRESS_LABEL.match(label):
+        return True
+    if control_type == "submit" and not _PROGRESS_LABEL.match(label):
+        return True
+    if control_type in {"checkbox", "radio", "password", "file"}:
+        return True
+    return False
+
+
+def _snapshot(page):
+    try:
+        raw = page.evaluate(_CHOICE_SCRIPT) or {}
+    except Exception:
+        return None
+    if not isinstance(raw, dict):
+        return None
+    choices = [item for item in (raw.get("choices") or []) if isinstance(item, dict) and item.get("label")]
+    return {
+        "dialog": bool(raw.get("dialog")),
+        "empty_fields": int(raw.get("empty_fields") or 0),
+        "choices": choices,
+        "url": str(raw.get("url") or getattr(page, "url", "") or ""),
+    }
+
+
+def _signature(snap):
+    parts = urlsplit(str((snap or {}).get("url") or ""))
+    labels = tuple(sorted(
+        " ".join(str(item.get("label") or "").split()).casefold()
+        for item in (snap or {}).get("choices") or []
+        if item.get("label")
+    ))
+    return (
+        parts.scheme,
+        parts.netloc.casefold(),
+        parts.path,
+        parts.query,
+        bool((snap or {}).get("dialog")),
+        labels,
+    )
+
+
+def navigation_fingerprint(url, choices, profile=None):
+    """Page name plus the visible choice labels. Host is stored separately."""
+    path = (urlsplit(str(url or "")).path or "/").replace("\\", "/")
+    name = path.rsplit("/", 1)[-1].casefold() or path.casefold()
+    labels = set()
+    for item in choices or []:
+        label = " ".join(str(item.get("label") or "").split()).casefold()[:80]
+        if not label:
+            continue
+        if profile is not None and _redact_text(label, profile) != label:
+            continue
+        labels.add(label)
+    return "nav|" + name + "|" + "|".join(sorted(labels))
+
+
+def _navigation_prompt(task, cards):
+    return (
+        "Choose the one visible control that best continues the user's task. "
+        "Reply with a JSON object {\"ref\":\"...\"} using only a ref from the list. "
+        "If none should be clicked, reply {\"ref\":\"\"}. "
+        "Never choose Submit, payment, a declaration, captcha, or OTP. "
+        "Do not repeat any personal data.\n"
+        "Task:\n"
+        + task
+        + "\nControls:\n"
+        + json.dumps(cards, ensure_ascii=False)
+    )
+
+
+def _parse_choice_ref(text):
+    raw = str(text or "").strip()
+    start = raw.find("{")
+    end = raw.rfind("}")
+    if start < 0 or end < start:
+        return ""
+    try:
+        parsed = json.loads(raw[start:end + 1])
+    except json.JSONDecodeError:
+        return ""
+    if not isinstance(parsed, dict):
+        return ""
+    return str(parsed.get("ref") or "").strip()
+
+
+def _nav_result(**extra):
+    result = {
+        "model_calls": 0,
+        "advanced": False,
+        "handoff": False,
+        "skipped": False,
+        "cached": False,
+        "reason": "",
+        "target": "",
+        "prompts": [],
+    }
+    result.update(extra)
+    return result
+
+
+def _page_advanced(before, after):
+    if not before or not after:
+        return False
+    if _signature(before) == _signature(after):
+        return False
+    landed = str(after.get("url") or "").casefold()
+    if landed.startswith("chrome-error:") or "err_blocked_by_client" in landed:
+        return False
+    return True
+
+
+def choose_navigation(browser, provider, profile, task="", usage=None):
+    """Pick one safe button, link, or tile when the page cannot be filled.
+
+    The model sees control text and the task only. The choice is cached for
+    this host and page after the UI advances, and a later visit does not ask again.
+    """
+    profile = profile if isinstance(profile, dict) else {}
+    page = browser._live_page() if callable(getattr(browser, "_live_page", None)) else getattr(browser, "_page", None)
+    if page is None:
+        return _nav_result(skipped=True)
+    before = _snapshot(page)
+    if before is None:
+        return _nav_result(skipped=True)
+    # Empty boxes inside the open dialog or page still belong to field filling.
+    if before["empty_fields"]:
+        return _nav_result(skipped=True)
+    safe = [item for item in before["choices"] if not _navigation_blocked(item)]
+    if not safe:
+        return _nav_result(handoff=True, reason="user_handoff_no_safe_progress")
+    goal = public_task(task, getattr(browser, "_learner_choice", None), profile)
+    if not goal:
+        goal = public_task(getattr(browser, "_navigation_task", ""), None, profile)
+    site = site_key_from_url(before["url"])
+    fingerprint = navigation_fingerprint(before["url"], before["choices"], profile)
+    cached = lookup_navigation(site, fingerprint) if site and fingerprint else None
+    chosen = None
+    calls = 0
+    prompts = []
+    cached_hit = False
+    if cached and cached.get("target"):
+        want = cached["target"].casefold()
+        chosen = next((item for item in safe if item["label"].casefold() == want), None)
+        if chosen is not None:
+            cached_hit = True
+    if chosen is None and len(safe) == 1 and _PROGRESS_LABEL.match(safe[0]["label"].strip()):
+        chosen = safe[0]
+    if chosen is None:
+        if not goal or provider is None or not getattr(provider, "available", lambda: False)():
+            return _nav_result(handoff=True, reason="user_handoff_no_safe_progress")
+        cards = []
+        by_ref = {}
+        for index, item in enumerate(safe, start=1):
+            ref = f"c{index}"
+            by_ref[ref] = item
+            cards.append({
+                "ref": ref,
+                "label": _redact_text(item["label"], profile)[:80],
+                "kind": item["kind"],
+            })
+        prompt = _navigation_prompt(goal, cards)
+        prompts.append(prompt)
+        try:
+            text = _ask_model(provider, prompt, usage)
+        except Exception:
+            text = ""
+        calls += 1
+        picked = by_ref.get(_parse_choice_ref(text).casefold())
+        if picked is None or _navigation_blocked(picked):
+            _log_calls(before["url"], calls, 0, 0)
+            return _nav_result(
+                model_calls=calls,
+                handoff=True,
+                reason="user_handoff_no_safe_progress",
+                prompts=prompts,
+            )
+        chosen = picked
+    if callable(getattr(browser, "_arm_scripted_page_change", None)):
+        try:
+            browser._arm_scripted_page_change(page)
+        except Exception:
+            pass
+    try:
+        clicked = bool(page.evaluate(_CLICK_SCRIPT, {
+            "id": chosen.get("id") or "",
+            "label": chosen.get("label") or "",
+        }))
+    except Exception:
+        clicked = False
+    if not clicked:
+        return _nav_result(
+            model_calls=calls,
+            handoff=True,
+            reason="user_handoff_no_safe_progress",
+            prompts=prompts,
+            cached=cached_hit,
+        )
+    try:
+        page.wait_for_function(
+            "(before) => location.href !== before",
+            arg=before["url"],
+            timeout=4000,
+        )
+    except Exception:
+        try:
+            page.wait_for_timeout(350)
+        except Exception:
+            pass
+    page = browser._live_page() if callable(getattr(browser, "_live_page", None)) else page
+    after = _snapshot(page) if page is not None else None
+    if after is None and page is not None:
+        try:
+            after = {
+                "url": str(page.url or ""),
+                "dialog": False,
+                "choices": [],
+                "empty_fields": 0,
+            }
+        except Exception:
+            after = None
+    advanced = _page_advanced(before, after)
+    remembered = " ".join(str(chosen.get("label") or "").split())
+    if remembered and _redact_text(remembered, profile) != remembered:
+        remembered = ""
+    if advanced and site and fingerprint and remembered:
+        remember_navigation(site, fingerprint, remembered, confirmed=True)
+    _log_calls(before["url"], calls, 1 if cached_hit else 0, 1 if advanced else 0)
+    if not advanced:
+        return _nav_result(
+            model_calls=calls,
+            handoff=True,
+            reason="user_handoff_no_safe_progress",
+            prompts=prompts,
+            target=chosen.get("label") or "",
+            cached=cached_hit,
+        )
+    return _nav_result(
+        model_calls=calls,
+        advanced=True,
+        target=chosen.get("label") or "",
+        prompts=prompts,
+        cached=cached_hit,
+    )

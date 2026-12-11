@@ -392,13 +392,14 @@ def _human_challenge(method, resource_type, url, handoff_origin):
     return method == "POST" and resource_type in {"document", "fetch", "xhr"}
 
 
-def network_decision(method, resource_type, url, permit=None, now=None, redirected=False, opening=False, human_handoff=False, handoff_origin=None, field_xhr=False, page_origin=None):
+def network_decision(method, resource_type, url, permit=None, now=None, redirected=False, opening=False, human_handoff=False, handoff_origin=None, field_xhr=False, page_origin=None, ai_idle=False):
     """Return (allowed, reason) for one browser request.
 
     GET/HEAD/OPTIONS that only retrieve data are allowed, including
     fetch/XHR, except OTP and payment endpoints. A GET that navigates
     the document is allowed only for the page being opened, for the one
-    URL an authorized action named, or as the redirect of that action.
+    URL an authorized action named, as the redirect of that action, or
+    when the person owns the page because automation is idle or handed off.
     """
     method = str(method or "").upper()
     resource_type = str(resource_type or "").lower()
@@ -426,6 +427,17 @@ def network_decision(method, resource_type, url, permit=None, now=None, redirect
             return True, "allowed_human_ajax"
     elif human_handoff and _human_challenge(method, resource_type, url, handoff_origin):
         return True, "allowed_human_challenge"
+    # Automation has stopped. A person may open the next page on this site.
+    # Payment, OTP, captcha, and final-submit endpoints stay denied.
+    if ai_idle and resource_type == "document" and method in _SAFE_METHODS | {"POST"}:
+        idle_origin = _origin(page_origin)
+        if idle_origin and _origin(url) == idle_origin:
+            if (
+                _WRITE_PROTECTED_ENDPOINT.search(endpoint)
+                or _HANDOFF_FORBIDDEN_ENDPOINT.search(endpoint)
+            ):
+                return False, "network_protected_endpoint"
+            return True, "allowed_idle_navigation"
     if method in _SAFE_METHODS and resource_type != "document":
         if resource_type in {"fetch", "xhr"} and _READ_PROTECTED_ENDPOINT.search(endpoint):
             return False, "network_protected_endpoint"

@@ -25,6 +25,14 @@ _LOADED = False
 
 _MAX_ENTRIES_PER_SITE = 200
 _STORE_FILENAME = "site_knowledge_v1.json"
+# Visible control text only. A navigation memory never stores a typed value.
+_NAV_BLOCKED = re.compile(
+    r"captcha|one[- ]?time|\botp\b|password|passcode|\bcvv\b|"
+    r"payment|pay now|pay fee|\bupi\b|\bpay\b|"
+    r"declar|hereby|\bconsent\b|\bagree\b|"
+    r"\bsubmit\b|\bfinal\b",
+    re.IGNORECASE,
+)
 
 
 def site_key_from_url(url: str) -> str:
@@ -79,12 +87,28 @@ def _storage_path() -> Path | None:
         return None
 
 
+def navigation_target_blocked(text):
+    """True when a visible control is payment, submit, captcha, OTP, or consent."""
+    return bool(_NAV_BLOCKED.search(" ".join(str(text or "").split())))
+
+
 def _sanitize_bucket(bucket):
     clean = {}
     if not isinstance(bucket, dict):
         return clean
     for fp, item in bucket.items():
         if not isinstance(item, dict):
+            continue
+        if str(item.get("kind") or "") == "navigation":
+            target = " ".join(str(item.get("target") or "").split())[:120]
+            if not target or not item.get("verified") or navigation_target_blocked(target):
+                continue
+            clean[str(fp)] = {
+                "kind": "navigation",
+                "target": target,
+                "verified": True,
+                "remembered_at": float(item.get("remembered_at") or time.time()),
+            }
             continue
         key = str(item.get("profile_key") or "").strip()
         if not key or key in {"otp", "captcha", "password", "payment", "consent"}:
@@ -153,6 +177,8 @@ def lookup(site_key: str, fingerprint: str):
         item = bucket.get(fp)
     if not isinstance(item, dict):
         return None
+    if str(item.get("kind") or "") == "navigation":
+        return None
     if not item.get("verified"):
         return None
     key = str(item.get("profile_key") or "").strip()
@@ -203,6 +229,58 @@ def remember(
         bucket[fp] = {
             "profile_key": key,
             "confidence": conf,
+            "verified": True,
+            "remembered_at": time.time(),
+        }
+        _persist()
+    return True
+
+
+def lookup_navigation(site_key: str, fingerprint: str):
+    """Return a confirmed navigation choice for this host, or None.
+
+    The target is visible control text. Values typed by a person are never stored.
+    """
+    _ensure_loaded()
+    site = str(site_key or "").strip().casefold()
+    fp = str(fingerprint or "").strip()
+    if not site or not fp:
+        return None
+    with _LOCK:
+        item = (_STORE.get(site) or {}).get(fp)
+    if not isinstance(item, dict) or str(item.get("kind") or "") != "navigation":
+        return None
+    if not item.get("verified"):
+        return None
+    target = " ".join(str(item.get("target") or "").split())
+    if not target or navigation_target_blocked(target):
+        return None
+    return {"target": target, "verified": True, "site_key": site}
+
+
+def remember_navigation(site_key: str, fingerprint: str, target: str, *, confirmed: bool = False):
+    """Remember a navigation choice only after the page actually advanced.
+
+    ``confirmed`` is the readback: the URL changed, a dialog closed, or the
+    visible choices changed. A click that did nothing is not stored.
+    """
+    if not confirmed:
+        return False
+    _ensure_loaded()
+    site = str(site_key or "").strip().casefold()
+    fp = str(fingerprint or "").strip()
+    label = " ".join(str(target or "").split())[:120]
+    if not site or not fp or not label or navigation_target_blocked(label):
+        return False
+    with _LOCK:
+        bucket = _STORE.setdefault(site, {})
+        if fp not in bucket and len(bucket) >= _MAX_ENTRIES_PER_SITE:
+            oldest = sorted(bucket.items(), key=lambda kv: kv[1].get("remembered_at") or 0)
+            for drop_fp, _ in oldest[: max(1, len(oldest) // 10)]:
+                bucket.pop(drop_fp, None)
+        bucket[fp] = {
+            "kind": "navigation",
+            "target": label,
             "verified": True,
             "remembered_at": time.time(),
         }

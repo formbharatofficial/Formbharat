@@ -437,6 +437,7 @@ class BrowserSession:
         self._handoff_required = False
         self._handoff_origin = ""
         self._actor = "ai"
+        self._navigation_idle = False
         self._handoff_secret = secrets.token_hex(16)
         self._pause_reason = ""
         self._planned_url = None
@@ -616,7 +617,7 @@ class BrowserSession:
                     });
                     const text = bits.join(" ").toLowerCase();
                     if (["payment", "paynow", "pay", "final", "finalsubmit", "password", "passwd", "signup", "createaccount"].some((word) => token(text, word))) return false;
-                    if (!humanHandoff) return false;
+                    if (!humanHandoff && !window.__fbNavigationIdle) return false;
                     if (/\\botp\\b|captcha|one[- ]?time|one-time-code/.test(text)) return true;
                     return true;
                 };
@@ -1132,6 +1133,7 @@ class BrowserSession:
             handoff_origin=self._handoff_origin,
             field_xhr=self._field_xhr_open(),
             page_origin=page_url,
+            ai_idle=bool(getattr(self, "_navigation_idle", False)),
         )
         if allowed and reason == "allowed_open" and not redirected:
             self._opening_used = True
@@ -1658,6 +1660,17 @@ class BrowserSession:
             tuple(controls),
         ))
 
+    def _set_navigation_idle(self, idle):
+        """Park or resume. While parked, the person may change page on this site."""
+        self._navigation_idle = bool(idle)
+        page = getattr(self, "_page", None)
+        if page is None:
+            return
+        try:
+            page.evaluate("(idle) => { window.__fbNavigationIdle = !!idle; }", bool(idle))
+        except Exception:
+            return
+
     def _show_handoff(self, page, reason, *, action="", target="", info=None):
         """Pause automation in this same window and clear every AI permit."""
         from app.safety_controller import _origin
@@ -1680,6 +1693,7 @@ class BrowserSession:
         self._planned_url = None
         self._planned_marker = None
         self._actor = "human"
+        self._set_navigation_idle(True)
         # Read-only diagnostic — must not affect pause/resume or filling.
         try:
             page_url = ""
@@ -2067,6 +2081,7 @@ class BrowserSession:
         self._actor = "ai"
         self._handoff_required = False
         self._pause_reason = ""
+        self._set_navigation_idle(False)
         try:
             page.evaluate(
                 "(secret) => window.__fbEndHandoff ? window.__fbEndHandoff(secret) : ''",
@@ -2295,6 +2310,7 @@ class BrowserSession:
         self._handoff_required = False
         self._handoff_origin = ""
         self._actor = "ai"
+        self._navigation_idle = False
         self._pause_reason = ""
         self._registration_done = set()
         self._network_blocked = False
@@ -4569,8 +4585,10 @@ class BrowserSession:
         # After the person finishes OTP/CAPTCHA/eKYC, clear yellow-bar handoff
         # when the page is safe again so name/address fill can continue once.
         if self._handoff_required and not self.resume_when_clear():
+            self._set_navigation_idle(True)
             return page.content()
         if self._actor != "ai":
+            self._set_navigation_idle(True)
             return page.content()
         from app.profile_document_verification import filling_gate
 
@@ -4580,6 +4598,16 @@ class BrowserSession:
             self._show_handoff(page, "profile_document_mismatch")
             return page.content()
         choice = learner_choice if isinstance(learner_choice, dict) else {}
+        from app.generic_filler import public_task
+
+        self._navigation_task = public_task(
+            "",
+            choice,
+            profile if isinstance(profile, dict) else {},
+        )
+        if choice:
+            self._learner_choice = choice
+        self._set_navigation_idle(False)
         # Default AI-first: ensure agent+provider for every App Flow call.
         agent = self._ensure_formbharat_agent()
         guide_proposer = proposer
@@ -4701,6 +4729,7 @@ class BrowserSession:
             if self._handoff_required and not self.resume_when_clear():
                 page = self._live_page()
                 self.url = page.url if page is not None else self.url
+                self._set_navigation_idle(True)
                 return self._content(page) if page is not None else ""
             # Always finish with Universal Engine for observe/plan/fill/readback.
             return _run_universal()
@@ -4822,6 +4851,7 @@ class BrowserSession:
             pass
         self._apply_saved_answers(page, choice, profile)
         self.url = page.url
+        self._set_navigation_idle(True)
         return self._content(page)
 
     def _actions_for_plan(self, planned):
@@ -5127,9 +5157,18 @@ class BrowserSession:
         self._learner_focus = False
         self._registration_context = board_context
         self._registration_identity = registration_identity
+        from app.generic_filler import public_task
+
+        nav_task = public_task(
+            getattr(self, "_navigation_task", ""),
+            getattr(self, "_learner_choice", None),
+            profile if isinstance(profile, dict) else {},
+        ) or "app_fill"
+        self._set_navigation_idle(False)
         if self._handoff_required and not self.resume_when_clear():
             page = self._live_page()
             if not self._recover_fillable_page(page, profile) and not self._wait_for_release(page):
+                self._set_navigation_idle(True)
                 return self._content(page) if page is not None else ""
         for _ in range(10):
             page = self._live_page()
@@ -5298,7 +5337,7 @@ class BrowserSession:
                     profile_id=profile_id,
                     board_context=board_context,
                     registration_identity=registration_identity,
-                    user_intent="app_fill",
+                    user_intent=nav_task,
                     state={
                         "has_observation": True,
                         "otp_challenge": bool(otp_challenge),
@@ -5339,6 +5378,9 @@ class BrowserSession:
                 break
 
             if cycle.get("handoff"):
+                if str(cycle.get("handoff_reason") or "") == "user_handoff_no_safe_progress":
+                    self._show_handoff(page, "user_handoff_no_safe_progress")
+                    break
                 if self._recover_fillable_page(page, profile):
                     continue
                 if self._form_is_fillable(page) and not self._page_looks_like_otp_challenge(page):
@@ -5438,6 +5480,9 @@ class BrowserSession:
             except Exception:
                 after_url = ""
             page_moved = bool(after_url and after_url != before_url)
+            if cycle.get("advanced") and still_room and not pending_files:
+                self._wait_page(page)
+                continue
             actions = list(cycle.get("actions") or [])
             had_click = any(
                 isinstance(item, dict) and item.get("action") == "click" for item in actions
@@ -5477,6 +5522,7 @@ class BrowserSession:
 
         page = self._live_page()
         self.url = page.url if page is not None else self.url
+        self._set_navigation_idle(True)
         return self._content(page) if page is not None else ""
 
     def _fill_saved_choices(self, page, state, district, vehicle):

@@ -708,7 +708,7 @@ def run_cycle(
     act_enabled = browser is not None and mode not in {"none", "plan", "plan_only", "off"}
     # A live model maps the page. Rules stay for offline tests with no model.
     if act_enabled and provider_ok:
-        from app.generic_filler import fill_visible_page
+        from app.generic_filler import choose_navigation, fill_visible_page
 
         generic = fill_visible_page(
             browser,
@@ -717,14 +717,22 @@ def run_cycle(
             observation=observation,
             usage=usage,
         )
-        result["provider_used"] = generic.get("model_calls", 0) > 0
-        result["model_attempted"] = generic.get("model_calls", 0) > 0
-        result["model_calls"] = int(generic.get("model_calls") or 0)
+        nav = choose_navigation(
+            browser,
+            provider,
+            profile if isinstance(profile, dict) else {},
+            task=user_intent,
+            usage=usage,
+        )
+        result["model_calls"] = int(generic.get("model_calls") or 0) + int(nav.get("model_calls") or 0)
+        result["provider_used"] = result["model_calls"] > 0
+        result["model_attempted"] = result["model_calls"] > 0
         result["verified"] = list(generic.get("verified") or [])
         result["stages"]["generic_fill"] = {
             "model_calls": result["model_calls"],
             "cached_fields": int(generic.get("cached_fields") or 0),
             "filled_fields": len(result["verified"]),
+            "navigation_cached": bool(nav.get("cached")),
         }
         result["stages"]["understand"] = {"ok": True, "source": "generic_filler", "error": ""}
         result["plan"] = {
@@ -748,9 +756,26 @@ def run_cycle(
         result["understanding"] = python_analysis
         page_plan = result["plan"]
         result["ok"] = True
-        if generic.get("handoff"):
+        if nav.get("advanced"):
+            result["advanced"] = True
+            result["reobserve"] = True
+            result["actions"].append({
+                "action": "click",
+                "target": str(nav.get("target") or "")[:80],
+                "source": "navigation",
+            })
+            result["replan"] = {
+                "phase": "verify_application",
+                "reason": "navigation",
+                "source": "generic_filler",
+            }
+        elif generic.get("handoff"):
             result["handoff"] = True
             result["handoff_reason"] = "user_handoff_otp_or_captcha"
+            result["replan"] = {"phase": "user_handoff", "reason": result["handoff_reason"]}
+        elif nav.get("handoff"):
+            result["handoff"] = True
+            result["handoff_reason"] = nav.get("reason") or "user_handoff_no_safe_progress"
             result["replan"] = {"phase": "user_handoff", "reason": result["handoff_reason"]}
         else:
             result["replan"] = {
