@@ -1,0 +1,168 @@
+{
+  "pilot": "sarathi_up_completion",
+  "safety": {
+    "otp": "user_controlled",
+    "captcha": "user_controlled",
+    "payment": "user_controlled",
+    "final_submit": "user_controlled"
+  },
+  "offline": {
+    "mode": "offline_plus_live_probe",
+    "note": "Field mapping from offline engine; live fill requires user CAPTCHA/OTP",
+    "prior_offline": {
+      "pilot": "sarathi_up",
+      "mode": "offline_engine_evidence",
+      "live_browser": false,
+      "live_pending_reason": "Live Sarathi UP page requires user OTP/CAPTCHA; automation must hand off. No Final Submit / Payment attempted. Offline field mapping evidence recorded.",
+      "safety": {
+        "otp": "user_controlled",
+        "captcha": "user_controlled",
+        "payment": "user_controlled",
+        "final_submit": "user_controlled"
+      },
+      "counts": {
+        "ready_offline": 11,
+        "skipped": 4,
+        "pending": 0
+      },
+      "fields": [
+        {
+          "logical": "state",
+          "control_id": "licenceFromState",
+          "profile_key": "state",
+          "status": "ready_offline",
+          "note": "mapped+gated piece=-"
+        },
+        {
+          "logical": "name_first",
+          "control_id": "fname",
+          "profile_key": "name",
+          "status": "ready_offline",
+          "note": "mapped+gated piece=first"
+        },
+        {
+          "logical": "name_last",
+          "control_id": "lname",
+          "profile_key": "name",
+          "status": "ready_offline",
+          "note": "mapped+gated piece=last"
+        },
+        {
+          "logical": "father_first",
+          "control_id": "swdfName",
+          "profile_key": "father_name",
+          "status": "ready_offline",
+          "note": "mapped+gated piece=first"
+        },
+        {
+          "logical": "father_last",
+          "control_id": "swdlName",
+          "profile_key": "father_name",
+          "status": "ready_offline",
+          "note": "mapped+gated piece=last"
+        },
+        {
+          "logical": "gender",
+          "control_id": "gender1",
+          "profile_key": "gender",
+          "status": "ready_offline",
+          "note": "mapped+gated piece=-"
+        },
+        {
+          "logical": "dob",
+          "control_id": "dateOfBirth",
+          "profile_key": "dob",
+          "status": "ready_offline",
+          "note": "mapped+gated piece=-"
+        },
+        {
+          "logical": "address",
+          "control_id": "presHouseNo",
+          "profile_key": "address",
+          "status": "ready_offline",
+          "note": "mapped+gated piece=-"
+        },
+        {
+          "logical": "district",
+          "control_id": "presDistrict",
+          "profile_key": "district",
+          "status": "ready_offline",
+          "note": "mapped+gated piece=-"
+        },
+        {
+          "logical": "pin",
+          "control_id": "presPinCode",
+          "profile_key": "pincode",
+          "status": "skipped",
+          "note": "incomplete pincode rejected \u2014 not invented"
+        },
+        {
+          "logical": "mobile",
+          "control_id": "mobileNumber",
+          "profile_key": "mobile",
+          "status": "ready_offline",
+          "note": "mapped+gated piece=-"
+        },
+        {
+          "logical": "email",
+          "control_id": "email",
+          "profile_key": "email",
+          "status": "ready_offline",
+          "note": "mapped+gated piece=-"
+        },
+        {
+          "logical": "rto",
+          "control_id": "licenceFromRTO",
+          "profile_key": "",
+          "status": "skipped",
+          "note": "no verified profile key for this portal control"
+        },
+        {
+          "logical": "qual",
+          "control_id": "eduQual",
+          "profile_key": "",
+          "status": "skipped",
+          "note": "no verified profile key for this portal control"
+        },
+        {
+          "logical": "cov",
+          "control_id": "cov",
+          "profile_key": "",
+          "status": "skipped",
+          "note": "no profile key"
+        }
+      ],
+      "notes": [
+        "Incomplete 5-digit pin stays skipped",
+        "RTO / qualification / COV skipped without verified keys",
+        "Father boxes never accept applicant name key",
+        "No PII values stored in this report"
+      ]
+    }
+  },
+  "live": {
+    "attempted": true,
+    "edge_available": true,
+    "url": "https://sarathi.parivahan.gov.in/sarathiservice/stateSelection.do",
+    "outcome": "opened_no_authenticated_form_fill",
+    "detail": "Page opened; no Learner Licence profile form filled in unattended mode. Full field pilot remains Pending for interactive user session.",
+    "fields_live": {
+      "state": "not_tested",
+      "name": "not_tested",
+      "father": "not_tested",
+      "gender": "not_tested",
+      "dob": "not_tested",
+      "address": "not_tested",
+      "district": "not_tested",
+      "pin": "not_tested",
+      "mobile": "not_tested",
+      "email": "not_tested",
+      "rto": "not_tested",
+      "eduQual": "not_tested",
+      "cov": "not_tested"
+    },
+    "page_title_len": 4,
+    "on_sarathi_host": true
+  },
+  "honest": "Live field-by-field fill was not completed unattended."
+}

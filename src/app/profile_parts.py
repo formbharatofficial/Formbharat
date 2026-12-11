@@ -147,16 +147,28 @@ def format_dob(value, field):
     year, month, day = numbers
     if not (1 <= month <= 12 and 1 <= day <= 31 and 1900 <= year <= 2100):
         return str(value or "").strip()
-    hint = _blob(field)
-    kind = str(field.get("type") or "").lower() if isinstance(field, dict) else ""
-    if kind == "date" or "yyyy-mm-dd" in hint:
+    placeholder = ""
+    pattern = ""
+    kind = ""
+    compact = ""
+    if isinstance(field, dict):
+        placeholder = str(field.get("placeholder") or "")
+        pattern = str(field.get("pattern") or "")
+        kind = str(field.get("type") or "").lower()
+        compact = re.sub(
+            r"[^a-z0-9]",
+            "",
+            f"{field.get('id') or ''}{field.get('name') or ''}".casefold(),
+        )
+    shape = f"{placeholder} {pattern} {kind}".casefold()
+    if kind == "date" or "yyyy-mm-dd" in shape:
         return f"{year:04d}-{month:02d}-{day:02d}"
-    if "dd/mm" in hint:
+    if "dd/mm" in shape:
         return f"{day:02d}/{month:02d}/{year:04d}"
-    if "dd-mm" in hint or "dd.mm" in hint:
+    if "dd-mm" in shape or "dd.mm" in shape:
         return f"{day:02d}-{month:02d}-{year:04d}"
-    # Sarathi and many Indian LL forms use text boxes named dateOfBirth.
-    if "dateofbirth" in hint.replace(" ", "") or hint.strip() in {"dob", "birth"}:
+    # A box whose own id is dateOfBirth, with no placeholder, uses day-month-year.
+    if "dateofbirth" in compact:
         return f"{day:02d}-{month:02d}-{year:04d}"
     return str(value or "").strip()
 
@@ -219,18 +231,14 @@ def address_written(value, field):
     text = str(value or "").strip()
     parts = address_lines(text)
     slot = address_slot(field)
-    if slot == "house":
-        # Single-line address still fills house/door boxes on Indian portals.
-        return parts[0] if parts else ""
-    if slot == "street":
-        if len(parts) > 1:
-            return parts[1]
-        return parts[0] if parts else ""
     if slot == "location":
-        if len(parts) > 2:
-            return ", ".join(parts[2:])
-        if len(parts) == 1:
-            return parts[0]
+        return text
+    if slot == "house" and len(parts) >= 2:
+        return parts[0]
+    if slot == "street" and len(parts) >= 2:
+        return parts[1]
+    if slot in {"house", "street"}:
+        # One freeform line is not split into house and street.
         return ""
     return text
 
@@ -349,10 +357,7 @@ def suggest(field, profile):
         return _ready("dob", format_dob(saved, field))
 
     if "rto" in hint or "regional transport" in hint:
-        saved = str(profile.get("district") or "").strip()
-        if not saved:
-            return None
-        return _ready("district", saved)
+        return None
 
     if "gender" in hint or hint.strip() in {"sex"}:
         saved = str(profile.get("gender") or "").strip().lower()

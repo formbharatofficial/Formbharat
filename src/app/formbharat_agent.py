@@ -616,9 +616,17 @@ class FormBharatAgent:
         state=None,
         browser=None,
         ai_required=False,
+        board_context=None,
+        registration_identity=None,
+        act_mode="actions",
         **_kwargs,
     ):
-        """Full Observe→Understand→Plan→Validate→Act→Readback→Learn→Re-plan cycle."""
+        """Full Observe→Understand→Plan→Validate→Act→Readback→Learn→Re-plan cycle.
+
+        Real App Fill passes the live BrowserSession with act_mode=\"actions\" so
+        ACT + DOM readback run inside agent_loop.run_cycle on that same session —
+        never a second engine and never apply_ai_guide (avoids recursive fill entry).
+        """
         if not isinstance(observation, dict):
             return _fail("agent_cycle", "observation dict is required", code="bad_request")
         from app.agent_loop import run_cycle
@@ -637,6 +645,10 @@ class FormBharatAgent:
             browser=browser,
             state=state,
             ai_required=bool(ai_required),
+            board_context=board_context,
+            registration_identity=registration_identity,
+            act_mode=act_mode,
+            profile_id=profile_id,
         )
         if not cycle.get("ok") and cycle.get("handoff") and ai_required:
             return _fail(

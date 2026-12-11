@@ -1,0 +1,50 @@
+{
+  "forms": {
+    "simple_registration": {
+      "engine": "apply_ai_guide",
+      "model_calls": 6,
+      "ai_understand_ok": true,
+      "live": {
+        "name": true,
+        "email": true,
+        "mobile": true
+      },
+      "verified_count": 3,
+      "mismatched_count": 0,
+      "handoff": true,
+      "father_not_in_applicant": true
+    },
+    "multipage_step1": {
+      "engine": "apply_ai_guide",
+      "model_calls": 2,
+      "ai_understand_ok": true,
+      "name_filled": true,
+      "father_filled": true,
+      "cross_person_ok": true
+    },
+    "dependent_upload": {
+      "engine": "apply_ai_guide",
+      "model_calls": 6,
+      "state_filled": true,
+      "city_filled": true,
+      "file_auto_uploaded": false,
+      "upload_remains_user_or_empty": true
+    }
+  },
+  "ai_live_workflow": {
+    "forms_tested": [
+      "dependent_upload",
+      "multipage_step1",
+      "simple_registration"
+    ],
+    "any_model_calls": true,
+    "total_recorded_calls": 14,
+    "note": "RecordingProvider stands in for Gemini; live key optional"
+  },
+  "safety": {
+    "otp": "user_controlled",
+    "captcha": "user_controlled",
+    "payment": "user_controlled",
+    "final_submit": "user_controlled"
+  }
+}

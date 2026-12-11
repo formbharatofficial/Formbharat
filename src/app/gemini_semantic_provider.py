@@ -107,7 +107,12 @@ class GeminiSemanticProvider:
         self.key_reader = key_reader or gemini_api_key
         self.meter = meter or ProposalMeter()
         self.timeout = timeout
-        self.model = MODEL_ID
+        import os
+        self.model = (
+            os.environ.get("FORMBHARAT_GEMINI_FILLER", "").strip()
+            or os.environ.get("FORMBHARAT_GEMINI_PLANNER", "").strip()
+            or MODEL_ID
+        )
 
     def ask(self, prompt):
         try:

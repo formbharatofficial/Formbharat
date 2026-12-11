@@ -146,14 +146,15 @@ def test_headed_edge_local_checkout_starts_the_agent_once(tmp_path, monkeypatch)
         page.wait_for_selector("text=सरकारी साइट पर लिखा")
         page.goto(base + "/apply/1/pay")
         page.click("#formbharat-start-fill")
-        page.wait_for_selector("text=already started")
+        # Same started application may reopen; do not create a second fee start.
+        page.wait_for_selector("text=सरकारी साइट पर लिखा")
 
         page.goto(base + "/synthetic")
         assert page.locator("input[name=otp]").count() == 1
         assert page.locator("input[name=captcha]").count() == 1
         assert page.locator("text=Submit").count() == 1
         assert posts == []
-        assert starts == [application_id]
+        assert starts == [application_id, application_id]
         assert orders == [2000, 2000, 2000]
         assert set(hosts) == {"127.0.0.1"}
         stored = fill_fee.get_application(int(application_id))

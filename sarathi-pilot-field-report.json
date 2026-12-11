@@ -1,0 +1,130 @@
+{
+  "pilot": "sarathi_up",
+  "mode": "offline_engine_evidence",
+  "live_browser": false,
+  "live_pending_reason": "Live Sarathi UP page requires user OTP/CAPTCHA; automation must hand off. No Final Submit / Payment attempted. Offline field mapping evidence recorded.",
+  "safety": {
+    "otp": "user_controlled",
+    "captcha": "user_controlled",
+    "payment": "user_controlled",
+    "final_submit": "user_controlled"
+  },
+  "counts": {
+    "ready_offline": 11,
+    "skipped": 4,
+    "pending": 0
+  },
+  "fields": [
+    {
+      "logical": "state",
+      "control_id": "licenceFromState",
+      "profile_key": "state",
+      "status": "ready_offline",
+      "note": "mapped+gated piece=-"
+    },
+    {
+      "logical": "name_first",
+      "control_id": "fname",
+      "profile_key": "name",
+      "status": "ready_offline",
+      "note": "mapped+gated piece=first"
+    },
+    {
+      "logical": "name_last",
+      "control_id": "lname",
+      "profile_key": "name",
+      "status": "ready_offline",
+      "note": "mapped+gated piece=last"
+    },
+    {
+      "logical": "father_first",
+      "control_id": "swdfName",
+      "profile_key": "father_name",
+      "status": "ready_offline",
+      "note": "mapped+gated piece=first"
+    },
+    {
+      "logical": "father_last",
+      "control_id": "swdlName",
+      "profile_key": "father_name",
+      "status": "ready_offline",
+      "note": "mapped+gated piece=last"
+    },
+    {
+      "logical": "gender",
+      "control_id": "gender1",
+      "profile_key": "gender",
+      "status": "ready_offline",
+      "note": "mapped+gated piece=-"
+    },
+    {
+      "logical": "dob",
+      "control_id": "dateOfBirth",
+      "profile_key": "dob",
+      "status": "ready_offline",
+      "note": "mapped+gated piece=-"
+    },
+    {
+      "logical": "address",
+      "control_id": "presHouseNo",
+      "profile_key": "address",
+      "status": "ready_offline",
+      "note": "mapped+gated piece=-"
+    },
+    {
+      "logical": "district",
+      "control_id": "presDistrict",
+      "profile_key": "district",
+      "status": "ready_offline",
+      "note": "mapped+gated piece=-"
+    },
+    {
+      "logical": "pin",
+      "control_id": "presPinCode",
+      "profile_key": "pincode",
+      "status": "skipped",
+      "note": "incomplete pincode rejected \u2014 not invented"
+    },
+    {
+      "logical": "mobile",
+      "control_id": "mobileNumber",
+      "profile_key": "mobile",
+      "status": "ready_offline",
+      "note": "mapped+gated piece=-"
+    },
+    {
+      "logical": "email",
+      "control_id": "email",
+      "profile_key": "email",
+      "status": "ready_offline",
+      "note": "mapped+gated piece=-"
+    },
+    {
+      "logical": "rto",
+      "control_id": "licenceFromRTO",
+      "profile_key": "",
+      "status": "skipped",
+      "note": "no verified profile key for this portal control"
+    },
+    {
+      "logical": "qual",
+      "control_id": "eduQual",
+      "profile_key": "",
+      "status": "skipped",
+      "note": "no verified profile key for this portal control"
+    },
+    {
+      "logical": "cov",
+      "control_id": "cov",
+      "profile_key": "",
+      "status": "skipped",
+      "note": "no profile key"
+    }
+  ],
+  "notes": [
+    "Incomplete 5-digit pin stays skipped",
+    "RTO / qualification / COV skipped without verified keys",
+    "Father boxes never accept applicant name key",
+    "No PII values stored in this report"
+  ]
+}

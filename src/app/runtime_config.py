@@ -171,6 +171,8 @@ def production_configuration_errors():
         )
     if os.environ.get("FORMBHARAT_RAZORPAY_KEY_ID", "").strip().startswith("rzp_live"):
         errors.append("Razorpay live keys are refused. Live mode is not enabled.")
+    if os.environ.get("FORMBHARAT_BYPASS_FILL_FEE", "").strip() == "1":
+        errors.append("FORMBHARAT_BYPASS_FILL_FEE is not allowed in production.")
     return errors
 
 

@@ -175,12 +175,23 @@ def _infer_purpose(url, cue_blob, controls, fields, protected_cues):
     if "payment" in folded_url or "checkout" in folded_url or "pay" in folded_url.split("/"):
         return "payment"
     has_password = any(str(item.get("type") or "").lower() == "password" for item in controls)
-    auth_words = ("login", "sign in", "signin", "log in", "authenticate", "auth", "otp", "password")
-    if has_password or any(word in cue_blob for word in auth_words) or any(
+    if has_password or any(word in cue_blob for word in ("login", "sign in", "signin", "log in")):
+        return "login"
+    # A person ignores an "otp" web address once name, address, or date fields are visible.
+    semantic_keys = {
+        str((item.get("semantic_hint") or {}).get("profile_key") or "")
+        for item in fields
+    }
+    application_keys = {
+        "name", "father_name", "mother_name", "guardian_name", "dob", "address",
+        "district", "state", "pincode", "mobile", "email", "gender",
+    }
+    if semantic_keys & application_keys:
+        return "application"
+    auth_words = ("authenticate", "auth", "otp", "password")
+    if any(word in cue_blob for word in auth_words) or any(
         word in folded_url for word in ("login", "signin", "auth", "otp")
     ):
-        if has_password or "login" in cue_blob or "sign in" in cue_blob or "signin" in cue_blob:
-            return "login"
         return "auth"
     if protected_cues and any(word in cue_blob for word in ("otp", "captcha")) and not fields:
         return "auth"

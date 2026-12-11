@@ -28,7 +28,16 @@ class GeminiModelProvider(ModelProvider):
 
     def __init__(self, key=None, model=None):
         self._key = str(key if key is not None else gemini_api_key() or "").strip()
-        self._model = str(model or self.DEFAULT_MODEL).strip()
+        # Planner env wins for this provider. The filler env is passed per call.
+        chosen = model
+        if not chosen:
+            import os
+            chosen = (
+                os.environ.get("FORMBHARAT_GEMINI_PLANNER", "").strip()
+                or os.environ.get("FORMBHARAT_GEMINI_FILLER", "").strip()
+                or self.DEFAULT_MODEL
+            )
+        self._model = str(chosen).strip()
         self.last_error = ""
         self.calls = 0
 

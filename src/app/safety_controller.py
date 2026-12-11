@@ -4,9 +4,27 @@ This module is independent of any model provider. Unknown actions and
 controls are denied; sensitive actions are handed back to the user.
 """
 
+import json
+import logging
+import os
 import re
 import time
+from datetime import datetime, timezone
+from pathlib import Path
 from urllib.parse import unquote, urlsplit
+
+_LOG = logging.getLogger(__name__)
+
+
+_POSTAL_PHRASE = re.compile(
+    r"(?:\b(?:pin\s*code|pincode|postal\s*code|postal\s*pin|zip\s*code|zipcode)\b|पिन\s*कोड|पिनकोड)",
+    re.IGNORECASE,
+)
+
+
+def _without_postal_words(text):
+    """A postal pin code is an address. An ATM or UPI PIN stays sensitive."""
+    return _POSTAL_PHRASE.sub(" ", str(text or ""))
 
 
 _SENSITIVE = re.compile(
@@ -17,6 +35,16 @@ _SENSITIVE = re.compile(
     re.IGNORECASE,
 )
 _SAFE_NAVIGATION = {"next", "continue"}
+# Narrow Sarathi UP/LL public-entry labels only — never Submit/OTP/payment.
+_SARATHI_LL_ENTRY_LABELS = {
+    "issue of learners licence",
+    "apply for learner licence",
+    "application for new learner licence",
+}
+_SARATHI_LL_ENTRY_DEST = re.compile(
+    r"contactlessekyc\.do|newlldet\.do",
+    re.IGNORECASE,
+)
 _ACTIONS = {"type", "select", "check", "click", "close", "attach"}
 _LOGIN_CONTEXT = re.compile(r"\b(login|log in|sign[ -]?in|authentication|credentials)\b", re.IGNORECASE)
 PROTECTED_CONTEXT_PATTERN = (
@@ -59,7 +87,9 @@ _WRITE_PROTECTED_ENDPOINT = re.compile(
 )
 # Match anywhere in path/query — portals use many spellings (generateOTP, genrateOtp, …).
 _HANDOFF_CHALLENGE_ENDPOINT = re.compile(
-    r"otp|captcha|entcap|sendmobile|mobileauth",
+    r"otp|captcha|entcap|sendmobile|mobileauth|"
+    r"validateotp|verifyotp|checkotp|gencaptcha|refreshcaptcha|getcaptcha|"
+    r"mobileotp|sendotp|resendotp|genrateotp|generateotp",
     re.IGNORECASE,
 )
 _HANDOFF_FORBIDDEN_ENDPOINT = re.compile(
@@ -86,8 +116,13 @@ def _page_is_clear(evidence):
     """Page evidence shows no credential, challenge, payment, or final step."""
     if not isinstance(evidence, dict) or evidence.get("read") is not True:
         return False, "user_handoff_ambiguous_progression"
-    # Empty captcha/OTP inputs always block. Filled ones may leave cue words in text.
-    if evidence.get("has_unfilled_otp") or evidence.get("has_unfilled_captcha"):
+    # Empty captcha/OTP inputs always block, except the captcha at the bottom of
+    # the learner application form. That box stays for the person; it must not
+    # freeze name, date, and address filling. A visible OTP box still blocks.
+    final_captcha = bool(evidence.get("ll_final_captcha_only")) and not evidence.get("has_unfilled_otp")
+    if evidence.get("has_unfilled_otp") or (
+        evidence.get("has_unfilled_captcha") and not final_captcha
+    ):
         return False, "user_handoff_protected_page"
     captcha_control = bool(evidence.get("has_captcha_control"))
     otp_control = bool(evidence.get("has_otp_control"))
@@ -96,13 +131,13 @@ def _page_is_clear(evidence):
     captcha_filled = captcha_control and not evidence.get("has_unfilled_captcha")
     otp_filled = otp_control and not evidence.get("has_unfilled_otp")
     challenges_satisfied = captcha_filled or otp_filled
-    if evidence.get("sensitive_inputs") and not challenges_satisfied:
+    if evidence.get("sensitive_inputs") and not challenges_satisfied and not final_captcha:
         return False, "user_handoff_protected_page"
     text = str(evidence.get("page_text") or "")
     strip_parts = []
     if otp_filled or not otp_control:
         strip_parts.append(r"otp|one[ -]?time password|verification code|security code|access code")
-    if captcha_filled or not captcha_control:
+    if captcha_filled or not captcha_control or final_captcha:
         strip_parts.append(r"(?<!no )(?<!without )captcha")
     check_text = text
     if strip_parts and check_text:
@@ -117,8 +152,15 @@ def _page_is_clear(evidence):
     # Full-page protected flag can see past the short page_text sample. When no
     # OTP/CAPTCHA control is present, only keep it if stripped text still hits
     # password/payment/final cues — or when we have no text sample to recheck.
+    if final_captcha and check_text:
+        check_text = re.sub(
+            r"\b(hereby declare|i declare|declaration)\b",
+            " ",
+            check_text,
+            flags=re.IGNORECASE,
+        )
     if evidence.get("protected") and not challenges_satisfied:
-        if otp_control or captcha_control:
+        if (otp_control or captcha_control) and not final_captcha:
             return False, "user_handoff_protected_page"
         if not text:
             return False, "user_handoff_protected_page"
@@ -128,15 +170,68 @@ def _page_is_clear(evidence):
         # the deep flag was OTP/CAPTCHA wording alone — allow fill to continue.
         if check_text and _PROTECTED_CONTEXT.search(check_text):
             return False, "user_handoff_protected_page"
-        if text and _has_active_final_cue(text):
+        final_text = check_text if final_captcha else text
+        if final_text and _has_active_final_cue(final_text):
             return False, "user_handoff_possible_final_step"
     if text:
-        if _has_active_final_cue(text):
+        final_text = check_text if final_captcha else text
+        if _has_active_final_cue(final_text):
             return False, "user_handoff_possible_final_step"
         return True, "allowed"
     if evidence.get("final"):
         return False, "user_handoff_possible_final_step"
     return True, "allowed"
+
+
+_SAFE_LINK_NAV_WORDS = re.compile(
+    r"\b("
+    r"next|continue|proceed|start|begin|apply|register|enrol|enroll|"
+    r"get started|new application|fill (the )?form|go to (the )?form|"
+    r"application form|open form"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+def assess_safe_link_navigation(control, evidence):
+    """Allow ordinary same-site link navigation that is not payment/OTP/final.
+
+    Website-independent: keyed off label + href destination, not one portal.
+    Buttons without href stay under assess_progression / allowlist rules.
+    """
+    if not isinstance(control, dict):
+        return False, "user_handoff_ambiguous_progression"
+    kind = str(control.get("kind") or "").lower()
+    role = str(control.get("role") or "").lower()
+    if kind not in {"a", "link"} and role != "link":
+        return False, "user_handoff_click_not_allowlisted"
+    href = str(control.get("href") or "").strip()
+    if not href or href.startswith("#") or href.lower().startswith("javascript:"):
+        return False, "user_handoff_ambiguous_control"
+    label = " ".join(str(control.get("label") or "").split()).casefold()
+    if not label or label in {"login", "log in", "sign in", "logout", "pay", "payment"}:
+        return False, "user_handoff_sensitive_control"
+    blob = f"{label} {href}"
+    if _SENSITIVE.search(_without_postal_words(blob)):
+        return False, "user_handoff_sensitive_control"
+    # Destination gate for ordinary nav: block payment/OTP/final/password paths.
+    # Do not treat "register"/"signup" path segments as forbidden — many portals
+    # use those URLs for the public application form itself.
+    if _WRITE_PROTECTED_ENDPOINT.search(href) or _HANDOFF_CHALLENGE_ENDPOINT.search(href):
+        return False, "user_handoff_sensitive_control"
+    if re.search(
+        r"(?:^|[/_?&=.-])(?:payment|pay|paynow|final|finalsubmit|password|passwd)(?:[/_.?&=-]|$)",
+        href,
+        re.IGNORECASE,
+    ):
+        return False, "user_handoff_sensitive_control"
+    if not _SAFE_LINK_NAV_WORDS.search(label):
+        return False, "user_handoff_click_not_allowlisted"
+    if isinstance(evidence, dict):
+        clear, reason = _page_is_clear(evidence)
+        if not clear:
+            return False, reason
+    return True, "allowed_safe_link"
 
 
 def assess_progression(control, evidence):
@@ -161,7 +256,7 @@ def assess_progression(control, evidence):
         metadata = (str(control.get("label") or "") + " " + metadata).strip()
     else:
         metadata = re.sub(r"\bsubmit\b", " ", metadata, flags=re.IGNORECASE)
-    if _SENSITIVE.search(metadata):
+    if _SENSITIVE.search(_without_postal_words(metadata)):
         return False, "user_handoff_sensitive_control"
     clear, reason = _page_is_clear(evidence)
     if not clear:
@@ -297,13 +392,14 @@ def _human_challenge(method, resource_type, url, handoff_origin):
     return method == "POST" and resource_type in {"document", "fetch", "xhr"}
 
 
-def network_decision(method, resource_type, url, permit=None, now=None, redirected=False, opening=False, human_handoff=False, handoff_origin=None):
+def network_decision(method, resource_type, url, permit=None, now=None, redirected=False, opening=False, human_handoff=False, handoff_origin=None, field_xhr=False, page_origin=None, ai_idle=False):
     """Return (allowed, reason) for one browser request.
 
     GET/HEAD/OPTIONS that only retrieve data are allowed, including
     fetch/XHR, except OTP and payment endpoints. A GET that navigates
     the document is allowed only for the page being opened, for the one
-    URL an authorized action named, or as the redirect of that action.
+    URL an authorized action named, as the redirect of that action, or
+    when the person owns the page because automation is idle or handed off.
     """
     method = str(method or "").upper()
     resource_type = str(resource_type or "").lower()
@@ -318,16 +414,30 @@ def network_decision(method, resource_type, url, permit=None, now=None, redirect
         # Generate-OTP / captcha refresh are often XHR to oddly named endpoints.
         if _human_challenge(method, resource_type, url, handoff_origin):
             return True, "allowed_human_challenge"
-        # Gov portals often POST to *.do without "otp" in the path; allow those while paused.
+        # Gov portals often POST/GET to *.do or OTP helpers without "otp" in the path.
         if (
-            method == "POST"
+            method in _SAFE_METHODS | {"POST"}
             and resource_type in {"fetch", "xhr"}
             and not _HANDOFF_FORBIDDEN_ENDPOINT.search(endpoint)
-            and re.search(r"\.do(?:\?|$)", endpoint, re.IGNORECASE)
+            and (
+                re.search(r"\.do(?:\?|$)", endpoint, re.IGNORECASE)
+                or _HANDOFF_CHALLENGE_ENDPOINT.search(endpoint)
+            )
         ):
             return True, "allowed_human_ajax"
     elif human_handoff and _human_challenge(method, resource_type, url, handoff_origin):
         return True, "allowed_human_challenge"
+    # Automation has stopped. A person may open the next page on this site.
+    # Payment, OTP, captcha, and final-submit endpoints stay denied.
+    if ai_idle and resource_type == "document" and method in _SAFE_METHODS | {"POST"}:
+        idle_origin = _origin(page_origin)
+        if idle_origin and _origin(url) == idle_origin:
+            if (
+                _WRITE_PROTECTED_ENDPOINT.search(endpoint)
+                or _HANDOFF_FORBIDDEN_ENDPOINT.search(endpoint)
+            ):
+                return False, "network_protected_endpoint"
+            return True, "allowed_idle_navigation"
     if method in _SAFE_METHODS and resource_type != "document":
         if resource_type in {"fetch", "xhr"} and _READ_PROTECTED_ENDPOINT.search(endpoint):
             return False, "network_protected_endpoint"
@@ -346,6 +456,22 @@ def network_decision(method, resource_type, url, permit=None, now=None, redirect
         if int(permit.get("document_remaining") or 0) <= 0 or not _document_target_matches(url, permit):
             return False, "network_navigation_blocked"
         return True, "allowed_navigation"
+    # A field change may ask the same site for the next dropdown or a
+    # validation. That is not a navigation. Document posts, payment, OTP,
+    # captcha, and final-submit endpoints stay blocked.
+    if (
+        field_xhr
+        and method == "POST"
+        and resource_type in {"fetch", "xhr"}
+        and page_origin
+        and _origin(url) == _origin(page_origin)
+    ):
+        if (
+            _WRITE_PROTECTED_ENDPOINT.search(endpoint)
+            or _HANDOFF_FORBIDDEN_ENDPOINT.search(endpoint)
+        ):
+            return False, "network_protected_endpoint"
+        return True, "allowed_field_xhr"
     if method != "POST" or resource_type not in {"document", "fetch", "xhr"}:
         return False, "network_action_blocked"
     if not _permit_live(permit, moment) or not _same_origin(url, permit):
@@ -380,6 +506,11 @@ class ActionGateway:
             return allowed, reason
         kind = str(control.get("kind") or "").lower()
         if kind in {"a", "link"} or str(control.get("role") or "").lower() == "link":
+            if allowed:
+                return allowed, reason
+            link_ok, link_why = assess_safe_link_navigation(control, evidence)
+            if link_ok:
+                return True, "allowed_safe_link"
             return allowed, reason
         if allowed or reason == "user_handoff_submit_capable_control":
             progression, why = assess_progression(control, evidence)
@@ -432,6 +563,29 @@ def _registration_exception(action, control):
     ))
 
 
+def is_sarathi_learner_entry_control(control):
+    """True only for known Sarathi Learner Licence public-entry controls.
+
+    Requires a verified destination (href/onclick/form_action) to contactless
+    eKYC or newLLDet. Generic JS buttons and Submit stay denied.
+    """
+    if not isinstance(control, dict):
+        return False
+    label = " ".join(
+        str(control.get("label") or control.get("aria_label") or "").split()
+    ).casefold()
+    if label not in _SARATHI_LL_ENTRY_LABELS:
+        return False
+    control_type = str(control.get("type") or "").lower()
+    if control_type in {"submit", "reset", "image"}:
+        return False
+    destination = " ".join(
+        str(control.get(key) or "")
+        for key in ("href", "onclick", "form_action", "form_context")
+    )
+    return bool(_SARATHI_LL_ENTRY_DEST.search(destination))
+
+
 def classify_action(action, control=None):
     """Return (allowed, reason); caller must fail closed on malformed input."""
     if not isinstance(action, dict):
@@ -446,7 +600,7 @@ def classify_action(action, control=None):
     if _registration_exception(action, control):
         return True, "allowed"
     click_label = target.strip().casefold() if name == "click" else ""
-    if _SENSITIVE.search(" ".join((target, value))):
+    if _SENSITIVE.search(_without_postal_words(" ".join((target, value)))):
         # Exact "Submit" may still be an intermediate choice-step control; the
         # gateway upgrades only when page evidence proves it is not final.
         if not (name == "click" and click_label == "submit"):
@@ -457,7 +611,7 @@ def classify_action(action, control=None):
     # row/form_context often include neighboring CAPTCHA text on the same form.
     # Field actions key off the control itself; clicks still use the wider blob.
     own_keys = ("label", "name", "id", "placeholder", "aria_label", "autocomplete")
-    wide_keys = own_keys + ("row", "href", "form_context")
+    wide_keys = own_keys + ("row", "href", "form_context", "onclick")
     kind = str(control.get("kind") or "").lower()
     if kind == "a" or str(control.get("role") or "").lower() == "link":
         kind = "link"
@@ -469,8 +623,12 @@ def classify_action(action, control=None):
         label = str(control.get("label") or target).strip().casefold()
         if label == "submit":
             return False, "user_handoff_submit_capable_control"
-        if _SENSITIVE.search(metadata):
+        if _SENSITIVE.search(_without_postal_words(metadata)):
             return False, "user_handoff_sensitive_control"
+        from app.legacy_portal import legacy_portal_enabled
+
+        if legacy_portal_enabled() and is_sarathi_learner_entry_control(control):
+            return True, "allowed_sarathi_ll_entry"
         if kind == "link" and control.get("href") and label not in {"login", "pay", "payment"}:
             return True, "allowed"
         if label not in _SAFE_NAVIGATION:
@@ -485,7 +643,7 @@ def classify_action(action, control=None):
     # submit buttons. Strip the bare word before the shared sensitive scan.
     if name in {"select", "check"}:
         metadata = re.sub(r"\bsubmit\b", " ", metadata, flags=re.IGNORECASE)
-    if _SENSITIVE.search(metadata):
+    if _SENSITIVE.search(_without_postal_words(metadata)):
         return False, "user_handoff_sensitive_control"
     if name == "type":
         if _LOGIN_CONTEXT.search(str(control.get("form_context") or "")):
@@ -534,3 +692,227 @@ def handoff_reason(reason):
         "profile_document_mismatch": "A Profile and document identity mismatch must be corrected on the Profile page before assisted filling can continue.",
     }
     return labels.get(reason, "Automation stopped because this action could not be verified safely.")
+
+
+# Privacy-sensitive patterns for diagnostic text (labels/titles only — never form values).
+_DIAG_PRIVACY = re.compile(
+    r"("
+    r"\b\d{10}\b|"  # mobile-like
+    r"\b\d{12}\b|"  # aadhaar-like
+    r"\b\d{4}\s?\d{4}\s?\d{4}\b|"
+    r"\b[A-Z]{5}\d{4}[A-Z]\b|"  # PAN-like
+    r"\b(otp|aadhaar|aadhar|pan|password|passcode|captcha|cookie|token|bearer)\b"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def browser_error_log_path():
+    """Repo log for Edge launch/navigation failures. Not under LocalAppData."""
+    from app.runtime_config import REPO_ROOT
+
+    folder = REPO_ROOT / "diagnostics"
+    folder.mkdir(parents=True, exist_ok=True)
+    return folder / "browser_errors.log"
+
+
+def _condition_text(value, limit=180):
+    """Keep a pause condition readable. Drop long digit runs, not the condition word."""
+    text = " ".join(str(value or "").split())
+    text = re.sub(r"\d{6,}", "#", text)
+    return text[:limit]
+
+
+def append_auto_resume_log(decision, page_url="", **extra):
+    """Record one idle-handoff decision. Never writes OTP values or cookies."""
+    try:
+        url_text = sanitize_diagnostic_url(page_url)
+        if _DIAG_PRIVACY.search(url_text):
+            url_text = "[redacted]"
+        record = {
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "auto_resume_decision": str(decision or "")[:40],
+            "page_url": url_text,
+        }
+        for key in ("protected", "saw_pause", "pause_url"):
+            if key not in extra:
+                continue
+            value = extra.get(key)
+            if key == "pause_url":
+                record[key] = sanitize_diagnostic_url(value)
+            elif isinstance(value, bool):
+                record[key] = value
+            else:
+                record[key] = _condition_text(value, 80)
+        _append_diag_jsonl("auto_resume.jsonl", record)
+    except Exception:
+        return
+
+
+def append_network_guard_log(method, resource_type, url, outcome, reason):
+    """One guard decision. No cookies, bodies, or typed secrets."""
+    try:
+        url_text = sanitize_diagnostic_url(url)
+        url_text = re.sub(r"\d{6,}", "#", url_text)
+        record = {
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "method": str(method or "").upper()[:12],
+            "resource": str(resource_type or "").lower()[:24],
+            "outcome": "continue" if outcome == "continue" else "abort",
+            "reason": _condition_text(reason, 80),
+            "url": url_text[:300],
+        }
+        _append_diag_jsonl("network_guard.jsonl", record)
+    except Exception:
+        return
+
+
+def _append_diag_jsonl(name, record):
+    path = diagnostics_dir() / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(record, ensure_ascii=True) + "\n")
+
+
+def append_browser_error_log(stage, url, error, *, blocked=False, submission_blocked=False):
+    """Append one browser failure. Never raise, and never write cookie or OTP text."""
+    try:
+        message = " ".join(str(error or "").split())
+        if _DIAG_PRIVACY.search(message):
+            message = "[redacted]"
+        line = (
+            f"{datetime.now(timezone.utc).isoformat()} "
+            f"stage={stage} url={sanitize_diagnostic_url(url)} "
+            f"blocked={bool(blocked)} submission_blocked={bool(submission_blocked)} "
+            f"error={type(error).__name__}: {message[:500]}\n"
+        )
+        with browser_error_log_path().open("a", encoding="utf-8") as handle:
+            handle.write(line)
+    except Exception:
+        return
+    return browser_error_log_path()
+
+
+def diagnostics_dir():
+    """Directory for local safety-pause JSONL. Override with FORMBHARAT_DIAGNOSTICS_DIR."""
+    configured = os.environ.get("FORMBHARAT_DIAGNOSTICS_DIR", "").strip()
+    if configured:
+        return Path(configured)
+    base = os.environ.get("LOCALAPPDATA") or os.environ.get("TEMP") or "."
+    return Path(base) / "FormBharat" / "diagnostics"
+
+
+def sanitize_diagnostic_url(url):
+    """Keep host+path only. Drop query/fragment (may hold tokens)."""
+    parts = urlsplit(str(url or "").strip())
+    if parts.scheme and parts.netloc:
+        return f"{parts.scheme}://{parts.netloc}{parts.path or '/'}"
+    if parts.path:
+        return parts.path
+    return ""
+
+
+def sanitize_diagnostic_text(value, limit=120):
+    """Short public label/title text. Redact privacy-looking tokens."""
+    text = " ".join(str(value or "").split())
+    if not text:
+        return ""
+    if _DIAG_PRIVACY.search(text):
+        return "[redacted]"
+    return text[:limit]
+
+
+def build_safety_pause_record(
+    *,
+    pause_reason,
+    page_url="",
+    page_title="",
+    action="",
+    target="",
+    control=None,
+    decision="denied",
+    protected_trigger="",
+):
+    """Build one redacted pause record. Never includes form field values."""
+    info = control if isinstance(control, dict) else {}
+    # Prefer visible labels only — never input .value (may hold private data).
+    label = info.get("label") or info.get("aria_label") or target or ""
+    href = info.get("href") or ""
+    kind = str(info.get("kind") or "")
+    control_type = str(info.get("type") or "")
+    reason = str(pause_reason or "").strip() or "unknown"
+    return {
+        "timestamp": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "page_url": sanitize_diagnostic_url(page_url),
+        "page_title": sanitize_diagnostic_text(page_title, 160),
+        "proposed_action": str(action or "").strip()[:40],
+        "target_label": sanitize_diagnostic_text(label, 120),
+        "target_href": sanitize_diagnostic_url(href),
+        "target_kind": sanitize_diagnostic_text(kind, 40),
+        "target_type": sanitize_diagnostic_text(control_type, 40),
+        "pause_reason": sanitize_diagnostic_text(reason, 80),
+        "safety_decision": str(decision or "denied")[:40],
+        "handoff_message": sanitize_diagnostic_text(handoff_reason(reason), 240),
+        "protected_trigger": _condition_text(protected_trigger, 300),
+    }
+
+
+def append_safety_pause_diagnostic(record):
+    """Append one JSONL line. Failures never raise into the browser path."""
+    if not isinstance(record, dict):
+        return None
+    try:
+        folder = diagnostics_dir()
+        folder.mkdir(parents=True, exist_ok=True)
+        path = folder / "safety_pauses.jsonl"
+        line = json.dumps(record, ensure_ascii=False, separators=(",", ":"))
+        with path.open("a", encoding="utf-8") as handle:
+            handle.write(line + "\n")
+        _LOG.info(
+            "safety_pause reason=%s action=%s label=%s url=%s",
+            record.get("pause_reason"),
+            record.get("proposed_action"),
+            record.get("target_label"),
+            record.get("page_url"),
+        )
+        return path
+    except Exception:
+        _LOG.exception("safety pause diagnostic write failed")
+        return None
+
+
+def build_resume_diagnostic(**values):
+    """Build a privacy-safe Resume trace from categorical/boolean evidence only."""
+    allowed = {
+        "session_found", "same_session", "same_page", "page_category", "resume_decision",
+        "resume_when_clear_called", "stop_reason", "observation_started",
+        "fill_cycle_started", "readback_reached", "reopened",
+    }
+    record = {key: values.get(key) for key in allowed}
+    record["timestamp"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    # Fail closed if a caller accidentally supplies free-form text in a category.
+    categories = {"otp_challenge", "captcha_challenge", "application_form", "other_form", "stale_or_error", "unavailable", "unknown"}
+    if record.get("page_category") not in categories:
+        record["page_category"] = "unknown"
+    for key in ("session_found", "same_session", "same_page", "resume_when_clear_called", "observation_started", "fill_cycle_started", "readback_reached", "reopened"):
+        record[key] = bool(record.get(key))
+    for key in ("resume_decision", "stop_reason"):
+        reason = str(record.get(key) or "")
+        record[key] = reason[:64] if re.fullmatch(r"[A-Za-z0-9_]{1,64}", reason) else "unknown"
+    return record
+
+
+def append_resume_diagnostic(record):
+    """Append one categorical Resume event; diagnostics never interrupt the flow."""
+    if not isinstance(record, dict):
+        return None
+    try:
+        folder = diagnostics_dir()
+        folder.mkdir(parents=True, exist_ok=True)
+        path = folder / "resume_attempts.jsonl"
+        with path.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n")
+        return path
+    except Exception:
+        _LOG.exception("resume diagnostic write failed")
+        return None
